@@ -93,11 +93,32 @@ function publishCommand(command){
 }
 function readConfig(){return {host:$("host").value.trim(),port:$("port").value.trim(),protocol:$("protocol").value,path:$("path").value.trim()||"/mqtt",clientId:$("clientId").value.trim(),username:$("username").value,password:$("password").value,keepalive:$("keepalive").value,qos:$("qos").value}}
 function validConfig(c){if(!c.host||!c.port){toast("Informe o host e a porta WebSocket do broker.");return false}if(location.protocol==="https:"&&c.protocol==="ws"){toast("Esta página usa HTTPS. Selecione WSS para evitar conteúdo misto.");return false}return true}
-function navigate(page){document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id===`page-${page}`));document.querySelectorAll(".nav-link").forEach(b=>b.classList.toggle("active",b.dataset.page===page));$("pageTitle").textContent=titles[page]||"Projeto IoT";$("sidebar").classList.remove("open")}
-
+function closeSidebar(){
+  $("sidebar").classList.remove("open");
+  $("sidebarBackdrop").classList.remove("visible");
+  $("menuBtn").setAttribute("aria-expanded","false");
+  $("menuBtn").setAttribute("aria-label","Abrir menu de navegação");
+}
+function toggleSidebar(){
+  const open=$("sidebar").classList.toggle("open");
+  $("sidebarBackdrop").classList.toggle("visible",open);
+  $("menuBtn").setAttribute("aria-expanded",String(open));
+  $("menuBtn").setAttribute("aria-label",open?"Fechar menu de navegação":"Abrir menu de navegação");
+}
+function navigate(page){
+  const target=$("page-"+page);
+  if(!target)return;
+  document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p===target));
+  document.querySelectorAll(".nav-link").forEach(b=>b.classList.toggle("active",b.dataset.page===page));
+  $("pageTitle").textContent=titles[page]||"Projeto IoT";
+  closeSidebar();
+  window.scrollTo({top:0,behavior:"smooth"});
+}
 document.querySelectorAll(".nav-link").forEach(btn=>btn.addEventListener("click",()=>navigate(btn.dataset.page)));
 document.querySelectorAll("[data-goto]").forEach(btn=>btn.addEventListener("click",()=>navigate(btn.dataset.goto)));
-$("menuBtn").addEventListener("click",()=>$("sidebar").classList.toggle("open"));
+$("menuBtn").addEventListener("click",toggleSidebar);
+$("sidebarBackdrop").addEventListener("click",closeSidebar);
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closeSidebar()});
 document.querySelectorAll("[data-command]").forEach(b=>b.addEventListener("click",()=>publishCommand(b.dataset.command)));
 $("mqttForm").addEventListener("submit",e=>{e.preventDefault();const c=readConfig();if(validConfig(c))connectMQTT(c)});
 $("testConnection").addEventListener("click",()=>{const c=readConfig();if(validConfig(c)){connectMQTT(c);toast("Teste iniciado. Confira o estado e o monitor de mensagens.")}});
