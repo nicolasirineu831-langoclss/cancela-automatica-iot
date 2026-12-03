@@ -13,6 +13,9 @@ Dashboard acadêmico para acompanhar uma cancela automática por meio de ESP32 e
 - Controle manual que publica comandos MQTT e aguarda confirmação do dispositivo.
 - Página de configuração MQTT por WebSocket.
 - Histórico e monitor de mensagens.
+- Indicadores compactos de MQTT, ESP32, cancela e segurança.
+- Estado de segurança da passagem via `cancela/seguranca/estado`, com fechamento bloqueado quando desconhecido.
+- Estrutura PWA com manifesto, service worker, ícones e screenshots ilustrativas.
 - Exemplo de firmware ESP32 para telemetria de sensor e LEDs.
 - Documentação dos tópicos e da arquitetura.
 
@@ -37,7 +40,7 @@ O dashboard assina os tópicos descritos em [`docs/topicos-mqtt.md`](docs/topico
 
 ## Firmware
 
-O firmware em `esp32/firmware.ino` é um exemplo educacional de conectividade, leitura do sensor e telemetria dos LEDs. O acionamento do mecanismo móvel da cancela está intencionalmente desabilitado: a integração física exige projeto de segurança, sensores apropriados, circuito de potência adequado e validação presencial por profissional responsável.
+O firmware em `esp32/firmware.ino` é um exemplo educacional de conectividade, leitura do sensor de movimento e telemetria dos LEDs. Ele publica segurança como desconhecida porque não há sensor de proteção física documentado. O acionamento do mecanismo móvel da cancela está intencionalmente desabilitado: a integração física exige projeto de segurança, sensores apropriados, circuito de potência adequado e validação presencial por profissional responsável.
 
 Consulte `esp32/README.md` antes de adaptar o exemplo.
 
@@ -59,3 +62,12 @@ esp32/                  exemplo de firmware
 docs/                   documentação técnica
 .github/workflows/      publicação GitHub Pages
 ```
+
+
+## Segurança da passagem
+
+Consulte [`docs/seguranca.md`](docs/seguranca.md). O dashboard bloqueia FECHAR sem confirmação explícita de sensor de segurança instalado, área livre e permissão do controlador. O firmware demonstrativo não aciona o mecanismo e não simula proteção. A segurança real precisa ser implementada no hardware, independentemente do MQTT.
+
+## PWA e PWABuilder
+
+O projeto inclui `manifest.json`, `service-worker.js` e `assets/icons/`. Abra a URL HTTPS publicada no GitHub Pages e valide o PWA antes de fornecer a URL ao PWABuilder. As imagens em `assets/screenshots/` são mockups ilustrativos; substitua-as por capturas reais antes de divulgar o aplicativo.
