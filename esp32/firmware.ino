@@ -28,6 +28,7 @@ const char* T_RED = "cancela/led_vermelho/estado";
 const char* T_GATE = "cancela/estado";
 const char* T_ESP = "esp32/status";
 const char* T_EVENTS = "cancela/eventos";
+const char* T_SAFETY = "cancela/seguranca/estado";
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -50,9 +51,15 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   for (unsigned int i = 0; i < length; i++) message += (char)payload[i];
 
   if (String(topic) == T_COMMAND) {
-    // Integração do mecanismo intencionalmente desabilitada.
-    // Não movimente uma cancela real sem projeto de segurança validado.
-    publishJson(T_EVENTS, "{\"event\":\"command_received\",\"actuator\":\"not_integrated\"}", false);
+    // O exemplo não possui sensor de presença/obstáculo nem atuador integrado.
+    // Portanto, NENHUM comando movimenta a cancela neste firmware demonstrativo.
+    const bool isClose = message.indexOf("CLOSE") >= 0 || message.indexOf("close") >= 0;
+    if (isClose) {
+      publishJson(T_EVENTS, "{\"event\":\"close_rejected\",\"reason\":\"safety_unknown\"}", false);
+      publishJson(T_SAFETY, "{\"state\":\"unknown\",\"sensor_installed\":false,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"Protecao fisica nao integrada\"}");
+    } else {
+      publishJson(T_EVENTS, "{\"event\":\"command_received\",\"actuator\":\"not_integrated\"}", false);
+    }
     publishJson(T_GATE, "{\"state\":\"UNKNOWN\",\"reason\":\"actuator_not_integrated\"}");
   }
 }
@@ -71,6 +78,7 @@ void connectMqtt() {
       mqtt.publish(T_ESP, "{\"online\":true}", true);
       mqtt.subscribe(T_COMMAND);
       publishJson(T_GATE, "{\"state\":\"UNKNOWN\",\"reason\":\"actuator_not_integrated\"}");
+      publishJson(T_SAFETY, "{\"state\":\"unknown\",\"sensor_installed\":false,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"Sensor de protecao nao integrado\"}");
       publishJson(T_EVENTS, "{\"event\":\"esp32_connected\"}", false);
     } else {
       delay(3000);
