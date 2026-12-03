@@ -5,7 +5,12 @@ export const TOPICS = {
   green: "cancela/led_verde/estado",
   red: "cancela/led_vermelho/estado",
   esp: "esp32/status",
-  events: "cancela/eventos"
+  events: "cancela/eventos",
+  safety: "cancela/seguranca/estado"
 };
-export const SUBSCRIPTIONS = [TOPICS.gate, TOPICS.motion, TOPICS.green, TOPICS.red, TOPICS.esp, TOPICS.events];
-export const defaultState = () => ({gate:"Indisponível",motion:"Desconhecido",green:null,red:null,esp:false,lastSeen:null,lastMotion:null});
+export const SUBSCRIPTIONS = [TOPICS.gate, TOPICS.motion, TOPICS.green, TOPICS.red, TOPICS.esp, TOPICS.events, TOPICS.safety];
+export const defaultState = () => ({
+  gate: "Indisponível", motion: "Desconhecido", green: null, red: null,
+  esp: null, lastSeen: null, lastMotion: null,
+  safety: {state:"unknown", obstacle:null, sensorInstalled:false, closePermitted:false, detail:"Nenhum dispositivo de proteção confirmado"}
+});
