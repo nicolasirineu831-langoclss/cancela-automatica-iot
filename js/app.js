@@ -1,10 +1,9 @@
 import {TOPICS,SUBSCRIPTIONS,defaultState} from "./config.js";
-import {MqttController} from "./mqtt.js";
 
 const $ = id => document.getElementById(id);
 const state = defaultState();
 const events = [], messages = [], commands = [];
-let client = null, mqttController = null, toastTimer;
+let client = null, toastTimer;
 const titles = {dashboard:"Dashboard geral",controle:"Controle manual",monitoramento:"Monitoramento",automacao:"Automação",mqtt:"Conexão MQTT",historico:"Histórico de eventos",config:"Configurações",sobre:"Sobre o projeto"};
 
 function toast(message){const el=$("toast");el.textContent=message;el.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove("show"),3000)}
@@ -47,7 +46,7 @@ function connectMQTT(config){
   const url=`${config.protocol}://${config.host}:${config.port}${config.path.startsWith("/")?config.path:"/"+config.path}`;
   setConnection(false,"Conectando...");
   try{
-    client=mqtt.connect(url,{clientId:config.clientId||`ifpa-web-${Math.random().toString(16).slice(2,8)}`,username:config.username||undefined,password:config.password||undefined,keepalive:Number(config.keepalive)||30,clean:true,reconnectPeriod:3000,connectTimeout:10000});
+    client=window.mqtt.connect(url,{clientId:config.clientId||`ifpa-web-${Math.random().toString(16).slice(2,8)}`,username:config.username||undefined,password:config.password||undefined,keepalive:Number(config.keepalive)||30,clean:true,reconnectPeriod:3000,connectTimeout:10000});
     client.on("connect",()=>{setConnection(true,"Conectado");toast("Conexão MQTT estabelecida.");SUBSCRIPTIONS.forEach(t=>client.subscribe(t,{qos:Number(config.qos)||0},err=>{if(err)recordMessage("ERRO",t,err.message)}));addEvent("Broker conectado","MQTT",url)});
     client.on("reconnect",()=>setConnection(false,"Reconectando..."));
     client.on("close",()=>setConnection(false,"Desconectado"));
