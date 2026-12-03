@@ -22,7 +22,7 @@
   <div class="app-shell">
     <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <img class="brand-logo" src="assets/images/ifpa-logo-da-referencia.png" alt="Identidade visual do Instituto Federal do Pará — Campus Bragança">
+        <img class="brand-logo" src="assets/images/logo-ifpa.jpg" alt="Identidade visual do Instituto Federal do Pará — Campus Bragança">
         <div><strong>PROJETO IoT</strong><small>INFORMÁTICA 2025</small></div>
       </div>
       <div class="campus">INSTITUTO FEDERAL DO PARÁ <span>Campus Bragança</span></div>
@@ -45,7 +45,7 @@
 
     <main class="main">
       <header class="topbar">
-        <button class="menu-btn" id="menuBtn" aria-label="Abrir menu">☰</button>
+        <button class="menu-btn" id="menuBtn" type="button" aria-label="Abrir menu de navegação" aria-controls="sidebar" aria-expanded="false">☰</button>
         <div><div class="eyebrow">IFPA · CAMPUS BRAGANÇA</div><h1 id="pageTitle">Dashboard geral</h1></div>
         <div class="top-meta"><span class="status-pill"><i id="topDot"></i><b id="topConnection">Desconectado</b></span><span id="clock">--:--:--</span></div>
       </header>
@@ -142,11 +142,12 @@
 
       <section class="page" id="page-sobre">
         <div class="page-intro"><p class="eyebrow red">INSTITUCIONAL</p><h2>Sobre o projeto</h2></div>
-        <article class="panel about"><img class="about-logo" src="assets/images/ifpa-logo-da-referencia.png" alt="Identidade visual do IFPA Campus Bragança"><p class="eyebrow red">IFPA · CAMPUS BRAGANÇA</p><h2>Sistema IoT de Controle de Cancela Automática</h2><p class="muted">Projeto acadêmico que demonstra conceitos de Internet das Coisas, comunicação entre dispositivos e monitoramento remoto utilizando ESP32 e MQTT.</p><div class="about-grid"><div><small>PROFESSOR ORIENTADOR</small><b>Marcus Vinicius Brito</b></div><div><small>INTEGRANTES</small><b>Nicolas Almeida · Dilvana · Emiliane · Jonilson</b></div><div><small>CURSO</small><b>Informática</b></div><div><small>ANO</small><b>2025</b></div><div><small>TECNOLOGIAS</small><b>ESP32 · Arduino · MQTT · WebSocket · HTML · CSS · JavaScript</b></div></div></article>
+        <article class="panel about"><img class="about-logo" src="assets/images/logo-ifpa.jpg" alt="Identidade visual do IFPA Campus Bragança"><p class="eyebrow red">IFPA · CAMPUS BRAGANÇA</p><h2>Sistema IoT de Controle de Cancela Automática</h2><p class="muted">Projeto acadêmico que demonstra conceitos de Internet das Coisas, comunicação entre dispositivos e monitoramento remoto utilizando ESP32 e MQTT.</p><div class="about-grid"><div><small>PROFESSOR ORIENTADOR</small><b>Marcus Vinicius Brito</b></div><div><small>INTEGRANTES</small><b>Nicolas Almeida · Dilvana · Emiliane · Jonilson</b></div><div><small>CURSO</small><b>Informática</b></div><div><small>ANO</small><b>2025</b></div><div><small>TECNOLOGIAS</small><b>ESP32 · Arduino · MQTT · WebSocket · HTML · CSS · JavaScript</b></div></div></article>
       </section>
       <footer>IFPA — Campus Bragança <span>Projeto IoT · Informática 2025</span></footer>
     </main>
   </div>
+  <button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="Fechar menu"></button>
   <div class="toast" id="toast" role="status"></div>
   <script type="module" src="js/app.js"></script>
   <script>if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("service-worker.js").catch(err=>console.error("Service Worker:",err)));}</script>
