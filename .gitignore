@@ -1,0 +1,7 @@
+# Segredos e configurações locais
+.env
+secrets.h
+credentials.h
+*.local
+.DS_Store
+Thumbs.db

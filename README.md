@@ -1,0 +1,61 @@
+# Sistema IoT de Controle de Cancela Automática — IFPA
+
+Dashboard acadêmico para acompanhar uma cancela automática por meio de ESP32 e MQTT.
+
+**Instituição:** IFPA — Campus Bragança  
+**Projeto:** Informática 2025  
+**Professor orientador:** Marcus Vinicius Brito  
+**Equipe:** Nicolas Almeida, Dilvana, Emiliane e Jonilson
+
+## O que está incluído
+
+- Dashboard responsivo com estados da cancela, sensor, LEDs e ESP32.
+- Controle manual que publica comandos MQTT e aguarda confirmação do dispositivo.
+- Página de configuração MQTT por WebSocket.
+- Histórico e monitor de mensagens.
+- Exemplo de firmware ESP32 para telemetria de sensor e LEDs.
+- Documentação dos tópicos e da arquitetura.
+
+## Publicar no GitHub Pages
+
+1. Crie um repositório chamado `cancela-automatica-iot`.
+2. Envie todos os arquivos desta pasta para a raiz do repositório.
+3. No GitHub, acesse **Settings → Pages**.
+4. Em **Build and deployment**, selecione **Deploy from a branch**.
+5. Escolha `main` e `/ (root)`, depois salve.
+6. Aguarde a publicação e abra a URL informada pelo GitHub.
+
+O arquivo `.github/workflows/pages.yml` também contém um fluxo opcional de publicação automática por GitHub Actions. Se optar por ele, habilite Pages com a origem **GitHub Actions** nas configurações do repositório.
+
+## Configurar o MQTT
+
+Na página **Conexão MQTT**, informe os dados WebSocket fornecidos pelo administrador do broker. Para um site publicado em HTTPS, utilize WSS. O caminho mais comum é `/mqtt`, mas depende do broker.
+
+O dashboard assina os tópicos descritos em [`docs/topicos-mqtt.md`](docs/topicos-mqtt.md). Os nomes e formatos devem coincidir com o firmware.
+
+**Não coloque senhas, tokens ou certificados privados em arquivos versionados.** A senha digitada no dashboard permanece somente na memória da página e não é salva no navegador. Para um projeto real com vários usuários, use um backend intermediário com autenticação e autorização.
+
+## Firmware
+
+O firmware em `esp32/firmware.ino` é um exemplo educacional de conectividade, leitura do sensor e telemetria dos LEDs. O acionamento do mecanismo móvel da cancela está intencionalmente desabilitado: a integração física exige projeto de segurança, sensores apropriados, circuito de potência adequado e validação presencial por profissional responsável.
+
+Consulte `esp32/README.md` antes de adaptar o exemplo.
+
+## Limitações importantes
+
+- O dashboard não controla diretamente o motor; ele publica mensagens MQTT.
+- A tela só altera o estado da cancela quando recebe uma mensagem em `cancela/estado`.
+- Um sensor de movimento comum não deve ser tratado como sensor antiesmagamento.
+- Sem broker e ESP32 conectados, os estados permanecem como desconhecidos/indisponíveis. Não há dados fictícios apresentados como reais.
+- GitHub Pages hospeda arquivos estáticos. Não é adequado para guardar segredos de produção.
+
+## Estrutura
+
+```text
+assets/                 (recursos visuais opcionais)
+css/                    estilos
+js/                     lógica do dashboard e MQTT
+esp32/                  exemplo de firmware
+docs/                   documentação técnica
+.github/workflows/      publicação GitHub Pages
+```
