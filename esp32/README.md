@@ -1,24 +1,48 @@
-# Exemplo ESP32
+# Firmware do ESP32 — Cancela IoT IFPA
 
-Este firmware é uma base didática para conectar o ESP32 ao Wi-Fi e ao broker MQTT, ler um sensor digital e publicar o estado dos LEDs.
+Arquivos (todos na pasta `esp32/firmware/`, o Arduino IDE exige que a pasta tenha o mesmo nome do `.ino`):
 
-## Antes de compilar
+- `firmware.ino`: firmware completo.
+- `ca_cert.h`: certificados raiz públicos (DigiCert) para validar o EMQX.
+- `secrets.example.h`: modelo. Copie para `secrets.h` e preencha (Wi-Fi e usuário/senha do EMQX). **`secrets.h` nunca vai para o GitHub.**
 
-1. Confirme com o professor o modelo exato da placa e dos componentes.
-2. Instale a biblioteca `PubSubClient` pela Library Manager da Arduino IDE.
-3. Preencha SSID, senha Wi-Fi e dados do broker no arquivo `.ino`.
-4. Ajuste os GPIOs de entrada/saída de acordo com a placa e o circuito real.
-5. Configure o broker e os tópicos conforme `../docs/topicos-mqtt.md`.
+## Antes de gravar — CONFIRME OS PINOS
+
+No começo do `firmware.ino` está o bloco de configuração. Os pinos TRIG (25), ECHO (26) e SERVO (13) são valores de exemplo: **troque pelos pinos que você realmente usou**. LEDs usam 18 (verde) e 19 (vermelho), como no firmware original do projeto. Ajuste também `ANGLE_CLOSED` (0) e `ANGLE_OPEN` (90) ao movimento da sua cancela.
+
+## Gravação (computador com Arduino IDE 2.x)
+
+1. Instale o pacote de placas **esp32 (Espressif)** em Ferramentas -> Placa -> Gerenciador de placas.
+2. Em Gerenciar Bibliotecas instale **PubSubClient** (Nick O'Leary) e **ESP32Servo**.
+3. Abra `esp32/firmware/firmware.ino`, copie `secrets.example.h` para `secrets.h` (mesma pasta) e preencha.
+4. Placa: **ESP32 Dev Module**; escolha a porta; clique em Carregar. Se o upload ficar em "Connecting...", segure o botão BOOT.
+5. Abra o Monitor Serial em **115200**. Esperado:
+
+```
+=== Iniciando sistema: Cancela IoT IFPA Braganca ===
+[WIFI] Conectando ao Wi-Fi "..."
+[WIFI] Wi-Fi conectado. IP: ...
+[NTP] Sincronizando horario...
+[MQTT] Conectando ao MQTT e5a11b91.aka.us-east-1.emqxsl.com:8883 (TLS)...
+[MQTT] MQTT conectado.
+[MQTT] Inscrito no topico cancela/comando
+[SENSOR] Distancia: 23.4 cm | Obstaculo: nao | Cancela: FECHADA | ... | Wi-Fi: ok | MQTT: ok
+[CMD] Comando recebido: OPEN
+[CANCELA] Estado atual: ABRINDO ...
+```
+
+## Erros comuns no Monitor Serial
+
+| Mensagem | Causa provável |
+|---|---|
+| `rc=-2 (falha ao abrir conexao TCP/TLS...)` | Host/porta errados, certificado não confere, ou horário não sincronizado. Teste com `TLS_INSECURE_DEBUG 1` **só para diagnosticar**: se conectar, o problema é o certificado; volte para `0`. |
+| `rc=4 (usuario ou senha INVALIDOS)` | `MQTT_USER`/`MQTT_PASSWORD` em `secrets.h` errados (Client Authentication do EMQX). |
+| `rc=5 (NAO AUTORIZADO)` | ACL do EMQX bloqueando o usuário. |
+| `Aguardando sincronizacao de horario` repetido | A rede bloqueia NTP (porta UDP 123). Tente outro Wi-Fi/hotspot. |
+| `Obstaculo detectado` sempre | Sensor apontado para algo a menos de 15 cm; ajuste a posição ou `OBSTACLE_ON_CM`. |
+| `HC-SR04 sem eco ha 10 s` | Fiação TRIG/ECHO, falta de 5 V no sensor, ou nada a menos de ~4 m na frente. O fechamento fica bloqueado por segurança. |
+| ESP32 reinicia ao mover o servo | Alimente o servo por fonte 5 V separada (GND comum). |
 
 ## Limite de segurança
 
-O acionamento do motor/cancela está deliberadamente fora deste firmware. Não conecte motor, relé de potência ou carga diretamente a GPIO. Uma cancela real requer circuito de acionamento apropriado, limites de curso, parada de emergência e sensores de segurança adequados, projetados e validados por pessoa qualificada. Um sensor PIR/de movimento não substitui sensor de presença/antiesmagamento.
-
-O callback reconhece comandos, mas responde que o atuador não está integrado. Isso evita que um exemplo genérico movimente um mecanismo físico sem conhecer o hardware.
-
-
-## Proteção da passagem — limitação importante
-
-O sensor configurado em `PIN_SENSOR` é tratado apenas como sensor de movimento. Ele não comprova a presença de veículo nem constitui proteção antiesmagamento. O firmware publica o tópico `cancela/seguranca/estado` como `unknown`, sem sensor de proteção instalado e sem permissão para fechar. O comando CLOSE é rejeitado.
-
-Para integrar proteção real, o hardware deve ser avaliado e projetado por pessoa qualificada, com sensor/dispositivo de segurança apropriado e circuito de intertravamento diretamente no controlador. Somente depois de validar fisicamente esse circuito o firmware poderá publicar um estado seguro verdadeiro. Não basta alterar o JSON para liberar o botão.
+Veja `../docs/seguranca.md`: o HC-SR04 serve para a maquete, não substitui sensores de segurança certificados em uma cancela real, e o servo não tem realimentação de posição.
