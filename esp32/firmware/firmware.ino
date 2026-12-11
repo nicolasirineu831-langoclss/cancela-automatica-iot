@@ -9,6 +9,10 @@
   - Conecta ao Wi-Fi e ao broker EMQX por TLS (porta 8883) com validação do certificado.
   - Assina cancela/comando e executa OPEN / CLOSE (JSON {"command":"OPEN"} ou texto puro).
   - Lê o HC-SR04 continuamente e publica a distância em cancela/sensor.
+  - MODO AUTOMÁTICO: quando o sensor detecta um carro, abre; depois que o carro passa e a área
+    fica livre por alguns segundos, fecha. MODO MANUAL: só abre/fecha pelos comandos do app.
+    O modo é trocado pelo app (comandos AUTO / MANUAL), publicado em cancela/modo e guardado na
+    memória do ESP32 (continua após reiniciar). OPEN e CLOSE funcionam nos dois modos.
   - Publica estado da cancela, estado real dos LEDs, segurança, eventos e status do ESP32.
   - Toda a rede roda numa tarefa separada: se o Wi-Fi ou o MQTT caírem, o sensor, o servo e os
     LEDs continuam funcionando e a reconexão é tentada em segundo plano (com espera crescente).
@@ -34,6 +38,7 @@
 #include <PubSubClient.h>
 #include <ESP32Servo.h>
 #include <time.h>
+#include <Preferences.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASSWORD
@@ -42,7 +47,7 @@
 #endif
 #include "ca_cert.h"   // EMQX_CA_CERT
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.1.0"
 
 // =====================================================================================
 //  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
@@ -69,8 +74,12 @@ static const uint32_t SENSOR_PERIOD_MS   = 100;     // uma leitura a cada 100 ms
 static const uint32_t ECHO_TIMEOUT_US    = 25000UL; // ~4,3 m; limita o bloqueio do pulseIn a 25 ms
 static const float    MIN_VALID_CM       = 2.0f;
 static const float    MAX_VALID_CM       = 400.0f;
-static const float    OBSTACLE_ON_CM     = 15.0f;   // <= 15 cm: obstáculo
-static const float    OBSTACLE_OFF_CM    = 18.0f;   // >= 18 cm: livre (histerese contra oscilação)
+static const float    OBSTACLE_ON_CM     = 20.0f;   // <= 20 cm: carro/obstáculo PRESENTE (ajuste à sua maquete)
+static const float    OBSTACLE_OFF_CM    = 25.0f;   // >= 25 cm: livre (histerese contra oscilação)
+
+// Modo automático
+static const uint32_t AUTO_DETECT_MS      = 400;    // presença contínua por 0,4 s antes de abrir
+static const uint32_t AUTO_CLOSE_DELAY_MS = 5000;   // área livre por 5 s depois que o carro passa => fecha
 static const uint32_t SENSOR_FAULT_MS    = 10000;   // sem nenhum eco válido por 10 s => falha do sensor
 
 // Publicação (economia de mensagens)
@@ -100,6 +109,7 @@ static const char* T_GATE    = "cancela/estado";
 static const char* T_ESP     = "esp32/status";
 static const char* T_EVENTS  = "cancela/eventos";
 static const char* T_SAFETY  = "cancela/seguranca/estado";
+static const char* T_MODE    = "cancela/modo";
 
 // =====================================================================================
 //  Fila entre a tarefa de rede e o loop principal
@@ -121,6 +131,13 @@ static char g_clientId[40];
 //  Estado da cancela / sensor
 // =====================================================================================
 enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
+
+enum Mode : uint8_t { MODE_MANUAL = 0, MODE_AUTO = 1 };
+static Preferences g_prefs;
+static Mode     g_mode = MODE_AUTO;
+static int      g_pubMode = -1;
+static bool     g_presence = false;
+static uint32_t g_presenceStartMs = 0, g_lastPresenceMs = 0, g_openSinceMs = 0;
 
 static Servo     g_servo;
 static GateState g_gate       = G_CLOSED;
@@ -184,6 +201,12 @@ static void publishGate() {
   if (mqttPublish(T_GATE, b, true)) g_pubGate = (int)g_gate;
 }
 
+static void publishMode() {
+  char b[40];
+  snprintf(b, sizeof(b), "{\"mode\":\"%s\"}", g_mode == MODE_AUTO ? "AUTO" : "MANUAL");
+  if (mqttPublish(T_MODE, b, true)) g_pubMode = (int)g_mode;
+}
+
 static void publishLeds() {
   char b[32];
   if (g_pubGreen != (int)g_ledGreen) {
@@ -204,7 +227,7 @@ static void publishSafety() {
   if (code == 2)
     snprintf(b, sizeof(b), "{\"state\":\"fault\",\"sensor_installed\":true,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"Falha de leitura do HC-SR04 (sem eco)\"}");
   else if (code == 1)
-    snprintf(b, sizeof(b), "{\"state\":\"obstacle\",\"sensor_installed\":true,\"obstacle\":true,\"close_permitted\":false%s,\"detail\":\"Obstaculo detectado pelo HC-SR04\"}", dist);
+    snprintf(b, sizeof(b), "{\"state\":\"obstacle\",\"sensor_installed\":true,\"obstacle\":true,\"close_permitted\":false%s,\"detail\":\"Presenca/obstaculo detectado (HC-SR04)\"}", dist);
   else
     snprintf(b, sizeof(b), "{\"state\":\"free\",\"sensor_installed\":true,\"obstacle\":false,\"close_permitted\":true%s,\"detail\":\"Area livre (HC-SR04)\"}", dist);
   if (mqttPublish(T_SAFETY, b, true)) g_pubSafety = code;
@@ -445,6 +468,7 @@ static void updateLeds() {
 static void setGate(GateState s) {
   if (g_gate == s) return;
   g_gate = s;
+  if (s == G_OPEN) g_openSinceMs = millis();
   Serial.printf("[CANCELA] Estado atual: %s (angulo %d)\n", gateNamePt(s), g_angle);
   updateLeds();
   publishGate();
@@ -470,6 +494,36 @@ static void gateStep(uint32_t now) {
   g_servo.write(g_angle);
 
   if (g_angle == g_target) setGate(g_gate == G_OPENING ? G_OPEN : G_CLOSED);
+}
+
+// =====================================================================================
+//  Modo automático: detecta o carro, abre; fecha depois que ele passa
+// =====================================================================================
+static void autoStep(uint32_t now) {
+  if (g_obstacle) {                                   // presença (já com histerese)
+    if (!g_presence) { g_presence = true; g_presenceStartMs = now; }
+    g_lastPresenceMs = now;
+  } else {
+    g_presence = false;
+  }
+  if (g_mode != MODE_AUTO || g_sensorFault) return;
+
+  // Carro à frente por tempo suficiente e cancela fechada/fechando => abre
+  if (g_presence && (now - g_presenceStartMs) >= AUTO_DETECT_MS && (g_gate == G_CLOSED || g_gate == G_CLOSING)) {
+    Serial.println("[AUTO] Carro detectado: abrindo a cancela.");
+    publishEvent("auto_open", nullptr, "car_detected");
+    startOpening();
+    return;
+  }
+  // Cancela aberta e área livre há tempo suficiente => fecha
+  if (g_gate == G_OPEN && !g_presence) {
+    const uint32_t ref = (g_lastPresenceMs > g_openSinceMs) ? g_lastPresenceMs : g_openSinceMs;
+    if ((now - ref) >= AUTO_CLOSE_DELAY_MS) {
+      Serial.println("[AUTO] Carro passou e a area esta livre: fechando a cancela.");
+      publishEvent("auto_close", nullptr, "car_passed");
+      startClosing();
+    }
+  }
 }
 
 // =====================================================================================
@@ -520,8 +574,17 @@ static void handleCommand(const char* payload) {
     else if (g_obstacle)    { Serial.println("[CMD] CLOSE recusado: obstaculo.");        publishEvent("close_rejected", "CLOSE", "obstacle"); }
     else if (g_gate == G_CLOSED || g_gate == G_CLOSING) { publishEvent("already_closed", "CLOSE"); publishGate(); }
     else startClosing();
+  } else if (strcmp(cmd, "AUTO") == 0 || strcmp(cmd, "MANUAL") == 0) {
+    const Mode wanted = (cmd[0] == 'A') ? MODE_AUTO : MODE_MANUAL;
+    Serial.printf("[CMD] Comando recebido: %s\n", cmd);
+    publishEvent("command_received", cmd);
+    g_mode = wanted;
+    g_prefs.putUChar("mode", (uint8_t)g_mode);
+    g_lastPresenceMs = millis();                 // evita fechar na hora ao entrar no modo automático
+    Serial.printf("[MODO] Modo atual: %s\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
+    publishMode();
   } else {
-    Serial.println("[CMD] Comando desconhecido (esperado OPEN ou CLOSE).");
+    Serial.println("[CMD] Comando desconhecido (esperado OPEN, CLOSE, AUTO ou MANUAL).");
     publishEvent("command_unknown");
   }
 }
@@ -554,6 +617,10 @@ void setup() {
   snprintf(g_clientId, sizeof(g_clientId), "ifpa-esp32-%012llX", (unsigned long long)ESP.getEfuseMac());
   Serial.printf("[MQTT] Client ID do ESP32: %s\n", g_clientId);
 
+  g_prefs.begin("cancela", false);
+  g_mode = (g_prefs.getUChar("mode", (uint8_t)MODE_AUTO) == (uint8_t)MODE_MANUAL) ? MODE_MANUAL : MODE_AUTO;
+  Serial.printf("[MODO] Modo atual: %s (salvo na memoria)\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
+
   g_qOut = xQueueCreate(16, sizeof(OutMsg));
   g_qIn  = xQueueCreate(4, sizeof(InMsg));
   g_lastValidMs = millis();
@@ -569,12 +636,13 @@ void loop() {
   InMsg in;
   while (xQueueReceive(g_qIn, &in, 0) == pdTRUE) handleCommand(in.payload);
 
+  autoStep(now);
   gateStep(now);
 
   // Reconectou ao broker: invalida o que já foi publicado e reenvia tudo (estado, LEDs, segurança, sensor).
   if (g_connectSeq != g_seenConnectSeq) {
     g_seenConnectSeq = g_connectSeq;
-    g_pubGate = g_pubGreen = g_pubRed = g_pubSafety = g_pubValid = -1;
+    g_pubGate = g_pubGreen = g_pubRed = g_pubSafety = g_pubValid = g_pubMode = -1;
     g_lastHeartbeatMs = now - HEARTBEAT_MS;
     g_lastSensorPubMs = now - SENSOR_PUB_MAX_MS;
     publishEvent("esp32_connected");
@@ -582,6 +650,7 @@ void loop() {
 
   if (g_mqttConnected) {
     if (g_pubGate != (int)g_gate) publishGate();
+    if (g_pubMode != (int)g_mode) publishMode();
     publishLeds();
     if (g_pubSafety != safetyCode()) publishSafety();
 
@@ -597,8 +666,8 @@ void loop() {
     g_lastSerialMs = now;
     if (g_distValid) Serial.printf("[SENSOR] Distancia: %.1f cm | Obstaculo: %s", g_distance, g_obstacle ? "SIM" : "nao");
     else             Serial.printf("[SENSOR] Distancia: sem eco | Falha: %s", g_sensorFault ? "SIM" : "nao");
-    Serial.printf(" | Cancela: %s | LED verde: %s vermelho: %s | Wi-Fi: %s | MQTT: %s\n",
-                  gateNamePt(g_gate), g_ledGreen ? "on" : "off", g_ledRed ? "on" : "off",
+    Serial.printf(" | Modo: %s | Cancela: %s | LED verde: %s vermelho: %s | Wi-Fi: %s | MQTT: %s\n",
+                  g_mode == MODE_AUTO ? "AUTO" : "MANUAL", gateNamePt(g_gate), g_ledGreen ? "on" : "off", g_ledRed ? "on" : "off",
                   g_wifiUp ? "ok" : "OFF", g_mqttConnected ? "ok" : "OFF");
   }
 
