@@ -67,7 +67,7 @@
             <div class="panel-title"><div><p class="eyebrow">VISUALIZAÇÃO DO EQUIPAMENTO</p><h3>Cancela automática</h3></div><span class="live-label"><i></i> <span id="gateCaption">Estado não confirmado</span></span></div>
             <div class="gate-visual gate-visual-large"><div class="gate-post"></div><div class="gate-arm" id="gateArm"><span></span><span></span><span></span><span></span></div><div class="gate-base"></div><div class="road"></div></div>
             <div class="gate-caption"><span>Representação ilustrativa — não substitui sensores físicos.</span><b id="gateState">Indisponível</b></div>
-            <div class="quick-controls"><button class="action-btn open" data-command="OPEN">↑ ABRIR</button><button class="action-btn close" data-command="CLOSE">↓ FECHAR</button></div>
+            <div class="quick-controls"><button class="action-btn open" data-command="OPEN">↑ ABRIR</button><button class="action-btn close" data-command="CLOSE" disabled title="Bloqueado: falta proteção na zona de movimento.">↓ FECHAR</button></div>
             <button class="secondary full-btn" id="modeBtn" type="button" style="margin-top:10px">⟳ Modo: aguardando o ESP32</button>
             <p class="notice warning" id="safetyAlert" role="status">Segurança desconhecida: fechamento bloqueado até existir confirmação de um dispositivo de proteção adequado.</p>
           </article>
@@ -85,9 +85,9 @@
       </section>
 
       <section class="page" id="page-controle">
-        <div class="page-intro"><p class="eyebrow red">OPERAÇÃO</p><h2>Controle manual</h2><p class="muted">Levante e abaixe a cancela pelo app. Funciona nos dois modos; o fechamento é recusado se houver algo à frente do sensor.</p></div>
+        <div class="page-intro"><p class="eyebrow red">OPERAÇÃO</p><h2>Controle manual</h2><p class="muted">Abra a cancela pelo app. O fechamento está bloqueado porque o único HC-SR04 mede a aproximação e não protege toda a zona de movimento.</p></div>
         <div class="control-layout">
-          <article class="panel"><p class="eyebrow">ESTADO ATUAL</p><h3 id="controlGateState">Indisponível</h3><p class="muted">Estado reportado em <span id="controlUpdated">—</span></p><div class="control-buttons"><button class="action-btn open" data-command="OPEN">↑ Abrir cancela</button><button class="action-btn close" data-command="CLOSE">↓ Fechar cancela</button></div><p class="notice">Não opere o mecanismo real sem supervisão, dispositivos de proteção apropriados e validação presencial do sistema.</p></article>
+          <article class="panel"><p class="eyebrow">ESTADO ATUAL</p><h3 id="controlGateState">Indisponível</h3><p class="muted">Estado reportado em <span id="controlUpdated">—</span></p><div class="control-buttons"><button class="action-btn open" data-command="OPEN">↑ Abrir cancela</button><button class="action-btn close" data-command="CLOSE" disabled title="Bloqueado: falta proteção na zona de movimento.">↓ Fechar cancela</button></div><p class="notice">Não opere o mecanismo real sem supervisão, dispositivos de proteção apropriados e validação presencial do sistema.</p></article>
           <article class="panel"><p class="eyebrow">RETORNO DO SISTEMA</p><h3>Fila de comandos</h3><div id="commandFeedback" class="empty">Nenhum comando enviado.</div></article>
         </div>
       </section>
@@ -104,8 +104,8 @@
       </section>
 
       <section class="page" id="page-automacao">
-        <div class="page-intro"><p class="eyebrow red">REGRAS DO SISTEMA</p><h2>Automação</h2><p class="muted">Automático: o sensor HC-SR04 detecta o carro, abre a cancela e fecha depois que ele passa. Manual: só pelos botões do app. O modo fica salvo no ESP32.</p></div>
-        <article class="panel narrow"><div class="panel-title"><div><p class="eyebrow">MODO AUTOMÁTICO</p><h3>Automação da cancela</h3></div><span class="mode-tag" id="autoModeTag">MODO DESCONHECIDO</span></div><label class="switch-row"><span><b>Modo automático</b><small>Ligado: abre ao detectar o carro e fecha depois que ele passa. Desligado: modo manual.</small></span><input type="checkbox" id="automationToggle"></label><div class="notice warning">Com um único sensor, o sistema só sabe que há algo à frente. A cancela fecha quando a área fica livre por 5 s e reabre se algo aparecer durante o fechamento. Para manter a cancela aberta, use o modo manual. O HC-SR04 serve para a maquete e não substitui sensores de segurança certificados.</div><p id="automationStatus" class="muted">Modo desconhecido: aguardando o ESP32.</p></article>
+        <div class="page-intro"><p class="eyebrow red">REGRAS DO SISTEMA</p><h2>Automação</h2><p class="muted">Automático: o HC-SR04 detecta a aproximação e abre a cancela. O fechamento permanece bloqueado até a instalação e validação de proteção adequada. Manual: abertura pelo app.</p></div>
+        <article class="panel narrow"><div class="panel-title"><div><p class="eyebrow">MODO AUTOMÁTICO</p><h3>Automação da cancela</h3></div><span class="mode-tag" id="autoModeTag">MODO DESCONHECIDO</span></div><label class="switch-row"><span><b>Modo automático</b><small>Ligado: abre ao detectar a aproximação. Desligado: abertura manual pelo app.</small></span><input type="checkbox" id="automationToggle"></label><div class="notice warning">O único HC-SR04 está apontado para a aproximação do veículo. Ele não monitora toda a zona de movimento da cancela; por isso o firmware e o dashboard bloqueiam FECHAR. Instale e valide proteção apropriada antes de habilitar o fechamento. O HC-SR04 não substitui dispositivos de segurança certificados.</div><p id="automationStatus" class="muted">Modo desconhecido: aguardando o ESP32.</p></article>
       </section>
 
       <section class="page" id="page-mqtt">

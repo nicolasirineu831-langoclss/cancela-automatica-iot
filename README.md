@@ -14,7 +14,7 @@ Dashboard acadêmico para acompanhar uma cancela automática por meio de ESP32 e
 - Página de configuração MQTT por WebSocket.
 - Histórico e monitor de mensagens.
 - Indicadores compactos de MQTT, ESP32, cancela e segurança.
-- Estado de segurança da passagem via `cancela/seguranca/estado`, com fechamento bloqueado quando desconhecido.
+- Estado de segurança via `cancela/seguranca/estado`; nesta montagem o fechamento permanece bloqueado porque o HC-SR04 mede apenas a aproximação.
 - Estrutura PWA com manifesto, service worker, ícones e screenshots ilustrativas.
 - Exemplo de firmware ESP32 para telemetria de sensor e LEDs.
 - Documentação dos tópicos e da arquitetura.
