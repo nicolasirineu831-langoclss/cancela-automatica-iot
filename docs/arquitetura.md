@@ -1,38 +1,22 @@
 # Arquitetura do sistema
 
 ```text
-Navegador / Dashboard
-        |
-        | MQTT sobre WebSocket (WSS)
-        v
-     Broker MQTT
-        |
-        | MQTT
-        v
-       ESP32
-        |
-        +---- Sensor de movimento
-        +---- Indicadores LED
-        +---- Interface de acionamento (a projetar separadamente)
+Dashboard (GitHub Pages)  --WSS 8084 /mqtt-->  Broker EMQX Cloud  <--MQTT TLS 8883--  ESP32
+                                                                                         |
+                                                                       HC-SR04, servo, LED verde, LED vermelho
 ```
 
-## Fluxo de monitoramento
+## Firmware (duas partes independentes)
 
-1. O ESP32 lê as entradas e os estados dos LEDs.
-2. Publica os estados nos tópicos documentados.
-3. O broker distribui as mensagens aos clientes inscritos.
-4. O dashboard atualiza os indicadores somente com dados recebidos.
+- **Loop principal:** lê o HC-SR04 a cada 100 ms (mediana de 3), move o servo em passos de 1° sem bloquear, controla LEDs, decide obstáculo/falha e executa comandos.
+- **Tarefa de rede (FreeRTOS):** Wi-Fi, NTP, TLS e MQTT. Reconecta sozinha com espera crescente (5 s a 60 s). As duas partes conversam por filas, então uma queda de Wi-Fi/MQTT não para sensor, servo nem LEDs. Ao reconectar, o firmware republica estado, LEDs, segurança e sensor.
 
 ## Fluxo de comando
 
-1. O operador envia `OPEN` ou `CLOSE` ao tópico de comando.
-2. O ESP32 recebe e valida o comando.
-3. O firmware deve executar a lógica validada no controlador.
-4. O dispositivo publica o estado confirmado em `cancela/estado`.
+1. O dashboard publica `{"command":"OPEN"}` em `cancela/comando`.
+2. O ESP32 recebe, publica o evento `command_received` e move o servo (`OPENING` -> `OPEN`).
+3. O dashboard considera o comando confirmado ao ver `command_received` (ou a mudança de estado). Sem resposta em 5 s, mostra "SEM confirmação do ESP32".
 
-O exemplo fornecido não aciona um motor. A etapa física deve ser projetada e validada separadamente com dispositivos de segurança apropriados.
+## Fluxo de monitoramento
 
-
-## Canal de segurança da passagem
-
-O dashboard também assina `cancela/seguranca/estado`. Esse tópico é telemetria de um dispositivo de proteção físico, não uma substituição do intertravamento elétrico. O firmware deste pacote declara a segurança como desconhecida porque o material de hardware disponível não comprova um sensor antiesmagamento. O fechamento é bloqueado na interface enquanto não houver uma mensagem válida de área livre, sensor instalado e permissão do controlador. A proteção real deve atuar localmente no hardware mesmo sem rede ou dashboard.
+O ESP32 publica distância (a cada 2 s ou variação >= 2 cm), estado da cancela, LEDs e segurança apenas quando mudam, e o status (heartbeat) a cada 10 s. O dashboard separa visualmente: broker MQTT, ESP32, sensor, cancela e LEDs.

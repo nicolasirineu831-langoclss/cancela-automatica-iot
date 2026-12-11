@@ -1,19 +1,13 @@
 # Instalação e configuração
 
-## Dashboard local
+## Dashboard
+1. Publique a pasta no GitHub Pages (veja o README) ou abra com um servidor local (Live Server).
+2. Na página **Conexão MQTT** os campos de host, porta 8084, WSS, caminho `/mqtt`, Client ID e keep alive 60 já vêm preenchidos. Digite **usuário e senha** e clique em Conectar. "Salvar parâmetros" guarda tudo, menos a senha, neste navegador.
+3. A biblioteca MQTT.js é carregada de unpkg (versão fixa 5.14.1) com jsdelivr como reserva.
 
-Abra `index.html` por um servidor HTTP local (por exemplo, extensão Live Server no VS Code). A biblioteca MQTT.js é carregada por CDN, então é necessária conexão com a internet.
+## Firmware
+Veja `esp32/README.md`.
 
-## GitHub Pages
-
-Envie a pasta para um repositório GitHub e habilite Pages. Veja o passo a passo no README.
-
-## Broker
-
-Use um broker MQTT que ofereça WebSocket. Para site HTTPS, configure endpoint WSS com certificado válido. Informe host, porta, protocolo e caminho na tela MQTT.
-
-Não use broker público sem autenticação para controlar hardware real. Configure usuário, senha, ACLs e tópicos exclusivos do projeto.
-
-## Hardware
-
-Consulte `../esp32/README.md`. Confirme modelo exato da placa, sensor e LEDs com o professor antes de definir pinos e conexões.
+## Broker EMQX
+- Em **Access Control -> Client Authentication** crie um usuário para o ESP32 (e o do dashboard).
+- Deployments Serverless só aceitam TLS: use 8883 (MQTT) e 8084 (WSS).

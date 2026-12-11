@@ -1,41 +1,23 @@
 # Contrato de tópicos MQTT
 
-Os nomes abaixo são a convenção inicial do projeto. Mantenha-os iguais no dashboard e no firmware.
+Os nomes e formatos abaixo são idênticos em `js/config.js` (dashboard) e `esp32/firmware/firmware.ino` (firmware).
+Se mudar um tópico, mude nos dois lugares.
 
-| Tópico | Direção | Payload sugerido |
-|---|---|---|
-| `cancela/comando` | Dashboard → ESP32 | `{"command":"OPEN"}` ou `{"command":"CLOSE"}` |
-| `cancela/estado` | ESP32 → Dashboard | `{"state":"OPEN"}`, `{"state":"CLOSED"}` ou `{"state":"UNKNOWN"}` |
-| `cancela/sensor` | ESP32 → Dashboard | `{"motion":true}` ou `{"motion":false}` |
-| `cancela/led_verde/estado` | ESP32 → Dashboard | `{"state":true}` ou `{"state":false}` |
-| `cancela/led_vermelho/estado` | ESP32 → Dashboard | `{"state":true}` ou `{"state":false}` |
-| `esp32/status` | ESP32 → Dashboard | `{"online":true}` |
-| `cancela/eventos` | ESP32 → Dashboard | texto ou objeto JSON de evento |
+| Tópico | Direção | Retido | Payload |
+|---|---|---|---|
+| `cancela/comando` | Dashboard → ESP32 | não | `{"command":"OPEN"}` ou `{"command":"CLOSE"}` (o dashboard também envia `source` e `timestamp`). O firmware aceita também o texto puro `OPEN` / `CLOSE`. |
+| `cancela/estado` | ESP32 → Dashboard | sim | `{"state":"CLOSED\|OPENING\|OPEN\|CLOSING","angle":90}` |
+| `cancela/sensor` | ESP32 → Dashboard | não | `{"distance_cm":23.4,"valid":true}` ou `{"distance_cm":null,"valid":false}` (sem eco). O dashboard também aceita um número puro (`23.4`). |
+| `cancela/led_verde/estado` | ESP32 → Dashboard | sim | `{"state":true}` / `{"state":false}` (estado real do pino) |
+| `cancela/led_vermelho/estado` | ESP32 → Dashboard | sim | `{"state":true}` / `{"state":false}` |
+| `esp32/status` | ESP32 → Dashboard | sim | `{"online":true,"ip":"...","rssi":-58,"uptime_s":120,"fw":"2.0.0"}` a cada 10 s. Last Will (broker publica se o ESP32 cair): `{"online":false}` |
+| `cancela/eventos` | ESP32 → Dashboard | não | `{"event":"command_received","command":"OPEN","uptime_s":12}`. Eventos: `esp32_connected`, `command_received`, `command_invalid`, `command_unknown`, `already_open`, `already_closed`, `close_rejected` (com `reason`), `close_aborted`, `obstacle_detected`, `obstacle_cleared`, `sensor_fault`. |
+| `cancela/seguranca/estado` | ESP32 → Dashboard | sim | `{"state":"free\|obstacle\|fault","sensor_installed":true,"obstacle":false,"close_permitted":true,"distance_cm":60.0,"detail":"..."}` |
 
-## Observações
+## Regras de interpretação no dashboard
 
-- O estado da cancela deve representar uma confirmação do equipamento, nunca apenas o recebimento de um comando.
-- O dashboard interpreta os estados `OPEN`/`ABERTA`, `CLOSED`/`FECHADA` e `MOVING`/`EM MOVIMENTO`.
-- O firmware de exemplo publica telemetria do sensor e LEDs. Ele não confirma abertura/fechamento porque não aciona o mecanismo.
-- Configure ACLs no broker para limitar quais clientes podem publicar e assinar cada tópico.
-
-
-## Tópico adicional de segurança
-
-- `cancela/seguranca/estado` — estado informado pelo dispositivo de proteção da passagem.
-
-Formato recomendado quando houver hardware de segurança validado:
-
-```json
-{
-  "state": "free",
-  "sensor_installed": true,
-  "obstacle": false,
-  "close_permitted": true,
-  "detail": "Protecao validada e area livre"
-}
-```
-
-Estados possíveis: `free`, `obstacle`, `blocked`, `fault` e `unknown`. O dashboard só libera o botão FECHAR quando recebe explicitamente `state=free`, `sensor_installed=true`, `obstacle=false` e `close_permitted=true`. Ausência de mensagem, valores incompletos ou estado desconhecido bloqueiam o fechamento.
-
-**Atenção:** o firmware de exemplo publica `unknown`, pois o projeto fornecido só documenta um sensor de movimento comum e não comprova a existência de um dispositivo de proteção contra esmagamento. Não altere esses valores para `free` sem instalar e validar fisicamente o sensor/circuito de segurança.
+- **Valor retido não é valor ao vivo.** Mensagens retidas entregues ao assinar mostram o último estado conhecido, mas só mensagens não retidas provam que o ESP32 está falando agora. Sem mensagens ao vivo por 25 s, o dashboard mostra o ESP32 como "Sem resposta" e marca cancela, LEDs e sensor como desatualizados.
+- Leitura do sensor sem atualização por 8 s é mostrada como "Sensor sem resposta".
+- O dashboard só libera FECHAR com ESP32 ao vivo e `state=free`, `sensor_installed=true`, `obstacle=false` e `close_permitted=true`. O firmware também recusa o CLOSE localmente.
+- Nunca publique `cancela/comando` com a flag *retain*: o ESP32 repetiria o comando a cada reconexão.
+- Configure ACLs no EMQX: o usuário do dashboard só precisa publicar em `cancela/comando` e assinar os demais; o usuário do ESP32 faz o inverso.
