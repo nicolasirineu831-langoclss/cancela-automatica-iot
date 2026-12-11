@@ -34,7 +34,7 @@ function effectiveSafety(){
   if(isLive())return state.safety;
   return {state:"unknown",obstacle:null,sensorInstalled:false,closePermitted:false,detail:"ESP32 sem comunicação ao vivo: proteção não confirmada"};
 }
-function closeAllowed(){const s=effectiveSafety();return s.state==="free"&&s.sensorInstalled&&s.closePermitted}
+function closeAllowed(){return false} // Bloqueado nesta montagem: o HC-SR04 mede aproximacao, nao a zona de movimento.
 function espView(){
   if(!brokerUp)return{text:"Desconhecido",kind:"unknown",detail:"Sem conexão com o broker"};
   if(state.esp===false)return{text:"Desconectado",kind:"danger",detail:"O broker informou que o ESP32 está offline"};
@@ -57,7 +57,7 @@ function renderSafety(){
   setDot("safetyChipDot",kind);if($("monitorSafetyDot"))$("monitorSafetyDot").className="led "+(kind==="good"?"green on":kind==="danger"?"red on":"");
   const alert=$("safetyAlert");if(alert){alert.className="notice "+(kind==="good"?"safe":kind==="danger"?"danger":"warning");alert.textContent=kind==="good"?"Proteção reportada como instalada e área livre. O controlador (ESP32) ainda confere o obstáculo antes de fechar.":`FECHAMENTO BLOQUEADO: ${label.toUpperCase()}. ${detail}.`}
   const ok=closeAllowed();
-  document.querySelectorAll('[data-command="CLOSE"]').forEach(b=>{b.disabled=!ok;b.title=ok?"Enviar comando de fechamento":"Fechamento indisponível: não há confirmação ao vivo de área livre."});
+  document.querySelectorAll('[data-command="CLOSE"]').forEach(b=>{b.disabled=!ok;b.title=ok?"Enviar comando de fechamento":"Fechamento bloqueado: falta proteção na zona de movimento da cancela."});
 }
 function render(){
   const live=isLive(),now=Date.now();
@@ -95,7 +95,7 @@ function render(){
   setText("modeBtn",live&&state.mode?`⟳ Modo ${modeLabel} — tocar para mudar`:"⟳ Modo: aguardando o ESP32");
   setText("autoModeTag",live&&state.mode?`MODO ${modeLabel.toUpperCase()}`:"MODO DESCONHECIDO");
   const tg=$("automationToggle");if(tg){tg.checked=live&&state.mode==="AUTO";tg.disabled=!brokerUp}
-  setText("automationStatus",live&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta o carro, abre a cancela e fecha depois que ele passa. ABRIR/FECHAR também funcionam.":"Manual: a cancela só abre e fecha pelos botões do app."):"Modo desconhecido: aguardando o ESP32.");
+  setText("automationStatus",live&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta a aproximação e abre. O fechamento permanece bloqueado até instalar proteção adequada.":"Manual: o botão ABRIR funciona; FECHAR permanece bloqueado por segurança nesta montagem."):"Modo desconhecido: aguardando o ESP32.");
   // ESP32
   const ev=espView();setText("espState",ev.text);setText("espChipText",ev.text);setText("lastSeen",ev.detail);setText("mqttEspStatus",ev.text);setDot("espChipDot",ev.kind);
   setText("deviceCount",live?"1":"0");
@@ -246,7 +246,7 @@ async function connectMQTT(config){
 }
 function publishCommand(command){
   if(!client||!client.connected){toast("Conecte ao broker MQTT antes de enviar comandos.");return}
-  if(command==="CLOSE"&&!closeAllowed()){toast("Fechamento bloqueado: sem confirmação ao vivo de ESP32 online e área livre.");addEvent("Fechamento bloqueado","Dashboard","Estado de segurança não confirmado ao vivo","danger");return}
+  if(command==="CLOSE"&&!closeAllowed()){toast("Fechamento bloqueado: esta montagem não possui sensor de proteção da zona de movimento.");addEvent("Fechamento bloqueado","Dashboard","Estado de segurança não confirmado ao vivo","danger");return}
   if(!isLive())toast("Aviso: o ESP32 não está confirmado online. O comando será publicado, mas pode não ter efeito.");
   const payload=JSON.stringify({command,source:"dashboard-ifpa",timestamp:new Date().toISOString()});
   startPending(command);
