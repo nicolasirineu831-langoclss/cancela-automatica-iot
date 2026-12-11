@@ -9,20 +9,20 @@
   - Conecta ao Wi-Fi e ao broker EMQX por TLS (porta 8883) com validação do certificado.
   - Assina cancela/comando e executa OPEN / CLOSE (JSON {"command":"OPEN"} ou texto puro).
   - Lê o HC-SR04 continuamente e publica a distância em cancela/sensor.
-  - MODO AUTOMÁTICO: quando o sensor detecta um carro, abre; depois que o carro passa e a área
-    fica livre por alguns segundos, fecha. MODO MANUAL: só abre/fecha pelos comandos do app.
-    O modo é trocado pelo app (comandos AUTO / MANUAL), publicado em cancela/modo e guardado na
-    memória do ESP32 (continua após reiniciar). OPEN e CLOSE funcionam nos dois modos.
+  - MODO AUTOMÁTICO: o HC-SR04 detecta a aproximacao e solicita abertura. O fechamento fica
+    bloqueado porque este sensor nao monitora toda a zona de movimento da cancela.
+  - MODO MANUAL: OPEN funciona pelos comandos do app; CLOSE e recusado localmente ate instalar
+    protecao adequada na zona de movimento. AUTO / MANUAL e salvo na memoria do ESP32.
   - Publica estado da cancela, estado real dos LEDs, segurança, eventos e status do ESP32.
   - Toda a rede roda numa tarefa separada: se o Wi-Fi ou o MQTT caírem, o sensor, o servo e os
     LEDs continuam funcionando e a reconexão é tentada em segundo plano (com espera crescente).
 
   SEGURANÇA LOCAL (independente do dashboard)
-  - CLOSE é recusado se o HC-SR04 indicar obstáculo (<= OBSTACLE_ON_CM) ou falha de leitura.
-  - Se um obstáculo aparecer durante o fechamento, a cancela para e reabre.
-  - ATENÇÃO: o HC-SR04 é adequado para a maquete didática. Ele NÃO substitui sensores de segurança
-    certificados em uma cancela real. O servo não tem realimentação de posição: o estado ABERTA/FECHADA
-    reflete o ângulo comandado, não uma medição.
+  - CLOSE e recusado sempre nesta configuracao: o unico HC-SR04 esta voltado para aproximacao,
+    nao para a zona de movimento da cancela.
+  - O sensor de aproximacao nao e tratado como sensor de protecao. O fechamento so deve ser
+    habilitado apos instalar e validar protecao adequada, fim de curso e parada de emergencia.
+  - O servo nao tem realimentacao de posicao: o estado ABERTA/FECHADA reflete o angulo comandado.
 
   BIBLIOTECAS (Arduino IDE -> Gerenciar Bibliotecas)
   - PubSubClient (Nick O'Leary)
@@ -47,7 +47,7 @@
 #endif
 #include "ca_cert.h"   // EMQX_CA_CERT
 
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.2.0"
 
 // =====================================================================================
 //  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
@@ -57,15 +57,15 @@ static const char*    MQTT_HOST = "e5a11b91.aka.us-east-1.emqxsl.com";
 static const uint16_t MQTT_PORT = 8883;
 
 // Pinos (GPIO). Ajuste TRIG/ECHO/SERVO para os pinos que você realmente usou.
-static const int PIN_TRIG         = 25;   // HC-SR04 TRIG  (saída do ESP32)
-static const int PIN_ECHO         = 26;   // HC-SR04 ECHO  (entrada; o HC-SR04 responde com 5 V -> use divisor de tensão para 3,3 V)
-static const int PIN_SERVO        = 13;   // sinal do servo
-static const int PIN_LED_VERDE    = 18;   // aceso = cancela ABERTA
-static const int PIN_LED_VERMELHO = 19;   // aceso = cancela fechada / em movimento / desconhecida
+static const int PIN_TRIG         = 14;   // HC-SR04 TRIG  (saída do ESP32)
+static const int PIN_ECHO         = 27;   // HC-SR04 ECHO  (entrada; o HC-SR04 responde com 5 V -> use divisor de tensão para 3,3 V)
+static const int PIN_SERVO        = 26;   // sinal do servo
+static const int PIN_LED_VERDE    = 32;   // aceso = cancela ABERTA
+static const int PIN_LED_VERMELHO = 33;   // aceso = cancela fechada / em movimento / desconhecida
 
 // Servo
-static const int      ANGLE_CLOSED   = 0;    // ângulo da cancela fechada
-static const int      ANGLE_OPEN     = 90;   // ângulo da cancela aberta
+static const int      ANGLE_CLOSED   = 90;   // conforme teste informado pelo usuario
+static const int      ANGLE_OPEN     = 0;    // conforme teste informado pelo usuario
 static const int      SERVO_STEP_DEG = 1;    // graus por passo (movimento suave, sem travar o loop)
 static const uint32_t SERVO_STEP_MS  = 15;   // intervalo entre passos
 
@@ -79,7 +79,6 @@ static const float    OBSTACLE_OFF_CM    = 25.0f;   // >= 25 cm: livre (histeres
 
 // Modo automático
 static const uint32_t AUTO_DETECT_MS      = 400;    // presença contínua por 0,4 s antes de abrir
-static const uint32_t AUTO_CLOSE_DELAY_MS = 5000;   // área livre por 5 s depois que o carro passa => fecha
 static const uint32_t SENSOR_FAULT_MS    = 10000;   // sem nenhum eco válido por 10 s => falha do sensor
 
 // Publicação (economia de mensagens)
@@ -137,7 +136,7 @@ static Preferences g_prefs;
 static Mode     g_mode = MODE_AUTO;
 static int      g_pubMode = -1;
 static bool     g_presence = false;
-static uint32_t g_presenceStartMs = 0, g_lastPresenceMs = 0, g_openSinceMs = 0;
+static uint32_t g_presenceStartMs = 0;
 
 static Servo     g_servo;
 static GateState g_gate       = G_CLOSED;
@@ -170,7 +169,7 @@ static const char* gateName(GateState s) {
 static const char* gateNamePt(GateState s) {
   switch (s) { case G_CLOSED: return "FECHADA"; case G_OPENING: return "ABRINDO"; case G_OPEN: return "ABERTA"; default: return "FECHANDO"; }
 }
-static int safetyCode() { return g_sensorFault ? 2 : (g_obstacle ? 1 : 0); }   // 0 livre, 1 obstáculo, 2 falha
+static int safetyCode() { return 3; }   // 3 = desconhecida: HC-SR04 aponta para aproximacao, nao protege o curso da cancela
 
 // =====================================================================================
 //  Publicação (apenas coloca na fila; a tarefa de rede envia)
@@ -220,17 +219,10 @@ static void publishLeds() {
 }
 
 static void publishSafety() {
-  const int code = safetyCode();
-  char dist[24] = "";
-  if (g_distValid) snprintf(dist, sizeof(dist), ",\"distance_cm\":%.1f", g_distance);
-  char b[220];
-  if (code == 2)
-    snprintf(b, sizeof(b), "{\"state\":\"fault\",\"sensor_installed\":true,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"Falha de leitura do HC-SR04 (sem eco)\"}");
-  else if (code == 1)
-    snprintf(b, sizeof(b), "{\"state\":\"obstacle\",\"sensor_installed\":true,\"obstacle\":true,\"close_permitted\":false%s,\"detail\":\"Presenca/obstaculo detectado (HC-SR04)\"}", dist);
-  else
-    snprintf(b, sizeof(b), "{\"state\":\"free\",\"sensor_installed\":true,\"obstacle\":false,\"close_permitted\":true%s,\"detail\":\"Area livre (HC-SR04)\"}", dist);
-  if (mqttPublish(T_SAFETY, b, true)) g_pubSafety = code;
+  // O HC-SR04 instalado mede a aproximacao do veiculo. Ele nao monitora
+  // toda a zona de movimento da cancela; portanto nunca autoriza fechamento.
+  const char* b = "{\"state\":\"unknown\",\"sensor_installed\":false,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"HC-SR04 mede aproximacao; protecao da area de movimento nao instalada\"}";
+  if (mqttPublish(T_SAFETY, b, true)) g_pubSafety = safetyCode();
 }
 
 static void publishSensor(uint32_t now) {
@@ -468,14 +460,12 @@ static void updateLeds() {
 static void setGate(GateState s) {
   if (g_gate == s) return;
   g_gate = s;
-  if (s == G_OPEN) g_openSinceMs = millis();
   Serial.printf("[CANCELA] Estado atual: %s (angulo %d)\n", gateNamePt(s), g_angle);
   updateLeds();
   publishGate();
 }
 
 static void startOpening() { g_target = ANGLE_OPEN;   setGate(G_OPENING); }
-static void startClosing() { g_target = ANGLE_CLOSED; setGate(G_CLOSING); }
 
 static void gateStep(uint32_t now) {
   if (g_gate != G_OPENING && g_gate != G_CLOSING) return;
@@ -497,32 +487,23 @@ static void gateStep(uint32_t now) {
 }
 
 // =====================================================================================
-//  Modo automático: detecta o carro, abre; fecha depois que ele passa
+//  Modo automatico: detecta a aproximacao e solicita abertura; nao fecha
 // =====================================================================================
 static void autoStep(uint32_t now) {
-  if (g_obstacle) {                                   // presença (já com histerese)
+  if (g_obstacle) {
     if (!g_presence) { g_presence = true; g_presenceStartMs = now; }
-    g_lastPresenceMs = now;
   } else {
     g_presence = false;
   }
   if (g_mode != MODE_AUTO || g_sensorFault) return;
 
-  // Carro à frente por tempo suficiente e cancela fechada/fechando => abre
-  if (g_presence && (now - g_presenceStartMs) >= AUTO_DETECT_MS && (g_gate == G_CLOSED || g_gate == G_CLOSING)) {
-    Serial.println("[AUTO] Carro detectado: abrindo a cancela.");
-    publishEvent("auto_open", nullptr, "car_detected");
+  // O sensor aponta para a aproximacao: pode solicitar abertura,
+  // mas nao pode declarar livre a zona de movimento para fechar.
+  if (g_presence && (now - g_presenceStartMs) >= AUTO_DETECT_MS &&
+      (g_gate == G_CLOSED || g_gate == G_CLOSING)) {
+    Serial.println("[AUTO] Veiculo detectado na aproximacao: abrindo a cancela.");
+    publishEvent("auto_open", nullptr, "vehicle_approach_detected");
     startOpening();
-    return;
-  }
-  // Cancela aberta e área livre há tempo suficiente => fecha
-  if (g_gate == G_OPEN && !g_presence) {
-    const uint32_t ref = (g_lastPresenceMs > g_openSinceMs) ? g_lastPresenceMs : g_openSinceMs;
-    if ((now - ref) >= AUTO_CLOSE_DELAY_MS) {
-      Serial.println("[AUTO] Carro passou e a area esta livre: fechando a cancela.");
-      publishEvent("auto_close", nullptr, "car_passed");
-      startClosing();
-    }
   }
 }
 
@@ -568,19 +549,16 @@ static void handleCommand(const char* payload) {
     if (g_gate == G_OPEN || g_gate == G_OPENING) { publishEvent("already_open", "OPEN"); publishGate(); }
     else startOpening();
   } else if (strcmp(cmd, "CLOSE") == 0) {
-    Serial.println("[CMD] Comando recebido: CLOSE");
+    Serial.println("[CMD] CLOSE recebido, mas recusado: falta sensor que monitore a zona de movimento da cancela.");
     publishEvent("command_received", "CLOSE");
-    if (g_sensorFault)      { Serial.println("[CMD] CLOSE recusado: falha do sensor."); publishEvent("close_rejected", "CLOSE", "sensor_fault"); }
-    else if (g_obstacle)    { Serial.println("[CMD] CLOSE recusado: obstaculo.");        publishEvent("close_rejected", "CLOSE", "obstacle"); }
-    else if (g_gate == G_CLOSED || g_gate == G_CLOSING) { publishEvent("already_closed", "CLOSE"); publishGate(); }
-    else startClosing();
+    publishEvent("close_rejected", "CLOSE", "movement_zone_protection_not_installed");
+    publishSafety();
   } else if (strcmp(cmd, "AUTO") == 0 || strcmp(cmd, "MANUAL") == 0) {
     const Mode wanted = (cmd[0] == 'A') ? MODE_AUTO : MODE_MANUAL;
     Serial.printf("[CMD] Comando recebido: %s\n", cmd);
     publishEvent("command_received", cmd);
     g_mode = wanted;
     g_prefs.putUChar("mode", (uint8_t)g_mode);
-    g_lastPresenceMs = millis();                 // evita fechar na hora ao entrar no modo automático
     Serial.printf("[MODO] Modo atual: %s\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
     publishMode();
   } else {
