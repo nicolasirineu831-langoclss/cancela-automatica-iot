@@ -1,4 +1,4 @@
-const CACHE_NAME = "cancela-iot-pwa-v3";
+const CACHE_NAME = "cancela-iot-pwa-v4";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -7,6 +7,7 @@ const APP_SHELL = [
   "./css/responsive.css",
   "./js/app.js",
   "./js/config.js",
+  "./js/parsers.js",
   "./assets/images/logo-ifpa.jpg",
   "./assets/icons/icon-192.png",
   "./assets/icons/icon-512.png",
