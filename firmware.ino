@@ -1,0 +1,606 @@
+/*
+  IFPA — Campus Bragança | Projeto IoT: Cancela automática
+  ESP32 + sensor ultrassônico HC-SR04 + servo motor + LED verde/vermelho + MQTT com TLS (EMQX Cloud)
+
+  Professor: Marcus Vinicius Brito
+  Equipe: Nicolas Almeida, Dilvana, Emiliane e Jonilson
+
+  O QUE ESTE FIRMWARE FAZ
+  - Conecta ao Wi-Fi e ao broker EMQX por TLS (porta 8883) com validação do certificado.
+  - Assina cancela/comando e executa OPEN / CLOSE (JSON {"command":"OPEN"} ou texto puro).
+  - Lê o HC-SR04 continuamente e publica a distância em cancela/sensor.
+  - Publica estado da cancela, estado real dos LEDs, segurança, eventos e status do ESP32.
+  - Toda a rede roda numa tarefa separada: se o Wi-Fi ou o MQTT caírem, o sensor, o servo e os
+    LEDs continuam funcionando e a reconexão é tentada em segundo plano (com espera crescente).
+
+  SEGURANÇA LOCAL (independente do dashboard)
+  - CLOSE é recusado se o HC-SR04 indicar obstáculo (<= OBSTACLE_ON_CM) ou falha de leitura.
+  - Se um obstáculo aparecer durante o fechamento, a cancela para e reabre.
+  - ATENÇÃO: o HC-SR04 é adequado para a maquete didática. Ele NÃO substitui sensores de segurança
+    certificados em uma cancela real. O servo não tem realimentação de posição: o estado ABERTA/FECHADA
+    reflete o ângulo comandado, não uma medição.
+
+  BIBLIOTECAS (Arduino IDE -> Gerenciar Bibliotecas)
+  - PubSubClient (Nick O'Leary)
+  - ESP32Servo (Kevin Harrington / John K. Bennett)
+  Placa: "ESP32 Dev Module" (pacote esp32 da Espressif, 2.x ou 3.x).
+
+  ARQUIVOS NA MESMA PASTA: firmware.ino, ca_cert.h (já incluso) e secrets.h (você cria a partir de
+  secrets.example.h; NUNCA envie secrets.h ao GitHub).
+*/
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ESP32Servo.h>
+#include <time.h>
+
+#if __has_include("secrets.h")
+#include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASSWORD
+#else
+#error "Falta o arquivo secrets.h. Copie secrets.example.h para secrets.h e preencha os dados."
+#endif
+#include "ca_cert.h"   // EMQX_CA_CERT
+
+#define FW_VERSION "2.0.0"
+
+// =====================================================================================
+//  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
+// =====================================================================================
+// Broker EMQX (MQTT sobre TLS). O host vem do console da EMQX (página Overview).
+static const char*    MQTT_HOST = "e5a11b91.aka.us-east-1.emqxsl.com";
+static const uint16_t MQTT_PORT = 8883;
+
+// Pinos (GPIO). Ajuste TRIG/ECHO/SERVO para os pinos que você realmente usou.
+static const int PIN_TRIG         = 25;   // HC-SR04 TRIG  (saída do ESP32)
+static const int PIN_ECHO         = 26;   // HC-SR04 ECHO  (entrada; o HC-SR04 responde com 5 V -> use divisor de tensão para 3,3 V)
+static const int PIN_SERVO        = 13;   // sinal do servo
+static const int PIN_LED_VERDE    = 18;   // aceso = cancela ABERTA
+static const int PIN_LED_VERMELHO = 19;   // aceso = cancela fechada / em movimento / desconhecida
+
+// Servo
+static const int      ANGLE_CLOSED   = 0;    // ângulo da cancela fechada
+static const int      ANGLE_OPEN     = 90;   // ângulo da cancela aberta
+static const int      SERVO_STEP_DEG = 1;    // graus por passo (movimento suave, sem travar o loop)
+static const uint32_t SERVO_STEP_MS  = 15;   // intervalo entre passos
+
+// Sensor HC-SR04
+static const uint32_t SENSOR_PERIOD_MS   = 100;     // uma leitura a cada 100 ms
+static const uint32_t ECHO_TIMEOUT_US    = 25000UL; // ~4,3 m; limita o bloqueio do pulseIn a 25 ms
+static const float    MIN_VALID_CM       = 2.0f;
+static const float    MAX_VALID_CM       = 400.0f;
+static const float    OBSTACLE_ON_CM     = 15.0f;   // <= 15 cm: obstáculo
+static const float    OBSTACLE_OFF_CM    = 18.0f;   // >= 18 cm: livre (histerese contra oscilação)
+static const uint32_t SENSOR_FAULT_MS    = 10000;   // sem nenhum eco válido por 10 s => falha do sensor
+
+// Publicação (economia de mensagens)
+static const uint32_t SENSOR_PUB_MAX_MS  = 2000;    // publica a distância pelo menos a cada 2 s
+static const uint32_t SENSOR_PUB_MIN_MS  = 250;     // e no máximo a cada 250 ms
+static const float    SENSOR_PUB_DELTA   = 2.0f;    // ...ou quando variar >= 2 cm
+static const uint32_t HEARTBEAT_MS       = 10000;   // status do ESP32 a cada 10 s
+static const uint32_t SERIAL_REPORT_MS   = 1000;    // linha de resumo no monitor serial
+
+// Rede
+static const uint32_t WIFI_RETRY_MS      = 20000;   // reinicia a tentativa de Wi-Fi se ficar desconectado
+static const uint32_t MQTT_BACKOFF_MIN   = 5000;    // espera entre tentativas MQTT: 5 s, 10 s, 20 s ... até 60 s
+static const uint32_t MQTT_BACKOFF_MAX   = 60000;
+static const uint16_t MQTT_KEEPALIVE_S   = 30;
+
+// 0 = validação TLS normal (use sempre). 1 = SOMENTE para diagnóstico: aceita qualquer certificado.
+#define TLS_INSECURE_DEBUG 0
+
+// =====================================================================================
+//  TÓPICOS (iguais aos de js/config.js do dashboard)
+// =====================================================================================
+static const char* T_COMMAND = "cancela/comando";
+static const char* T_SENSOR  = "cancela/sensor";
+static const char* T_GREEN   = "cancela/led_verde/estado";
+static const char* T_RED     = "cancela/led_vermelho/estado";
+static const char* T_GATE    = "cancela/estado";
+static const char* T_ESP     = "esp32/status";
+static const char* T_EVENTS  = "cancela/eventos";
+static const char* T_SAFETY  = "cancela/seguranca/estado";
+
+// =====================================================================================
+//  Fila entre a tarefa de rede e o loop principal
+// =====================================================================================
+struct OutMsg { char topic[40]; char payload[200]; bool retain; };
+struct InMsg  { char payload[160]; };
+
+static QueueHandle_t g_qOut = nullptr;   // loop -> rede (publicações)
+static QueueHandle_t g_qIn  = nullptr;   // rede -> loop (comandos recebidos)
+
+static volatile bool     g_wifiUp        = false;
+static volatile bool     g_mqttConnected = false;
+static volatile uint32_t g_connectSeq    = 0;   // incrementa a cada (re)conexão MQTT
+static volatile uint32_t g_dropped       = 0;
+
+static char g_clientId[40];
+
+// =====================================================================================
+//  Estado da cancela / sensor
+// =====================================================================================
+enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
+
+static Servo     g_servo;
+static GateState g_gate       = G_CLOSED;
+static int       g_angle      = ANGLE_CLOSED;
+static int       g_target     = ANGLE_CLOSED;
+static uint32_t  g_lastStepMs = 0;
+
+static bool g_ledGreen = false;
+static bool g_ledRed   = true;
+
+static float    g_win[3]     = { -1, -1, -1 };
+static uint8_t  g_winIdx     = 0;
+static float    g_distance   = -1;       // distância filtrada (cm)
+static bool     g_distValid  = false;
+static uint32_t g_lastValidMs = 0;
+static uint32_t g_lastSampleMs = 0;
+static bool     g_obstacle   = false;
+static bool     g_sensorFault = false;
+
+// último valor entregue à fila de publicação (-1 = ainda não publicado)
+static int      g_pubGate = -1, g_pubGreen = -1, g_pubRed = -1, g_pubSafety = -1;
+static int      g_pubValid = -1;
+static float    g_pubDist = -1000;
+static uint32_t g_lastSensorPubMs = 0, g_lastHeartbeatMs = 0, g_lastSerialMs = 0;
+static uint32_t g_seenConnectSeq = 0;
+
+static const char* gateName(GateState s) {
+  switch (s) { case G_CLOSED: return "CLOSED"; case G_OPENING: return "OPENING"; case G_OPEN: return "OPEN"; default: return "CLOSING"; }
+}
+static const char* gateNamePt(GateState s) {
+  switch (s) { case G_CLOSED: return "FECHADA"; case G_OPENING: return "ABRINDO"; case G_OPEN: return "ABERTA"; default: return "FECHANDO"; }
+}
+static int safetyCode() { return g_sensorFault ? 2 : (g_obstacle ? 1 : 0); }   // 0 livre, 1 obstáculo, 2 falha
+
+// =====================================================================================
+//  Publicação (apenas coloca na fila; a tarefa de rede envia)
+// =====================================================================================
+static bool mqttPublish(const char* topic, const char* payload, bool retain) {
+  if (!g_mqttConnected) return false;
+  OutMsg m;
+  strlcpy(m.topic, topic, sizeof(m.topic));
+  strlcpy(m.payload, payload, sizeof(m.payload));
+  m.retain = retain;
+  if (xQueueSend(g_qOut, &m, 0) != pdTRUE) { g_dropped++; return false; }
+  return true;
+}
+
+static void publishEvent(const char* name, const char* command = nullptr, const char* reason = nullptr) {
+  char b[180];
+  int n = snprintf(b, sizeof(b), "{\"event\":\"%s\"", name);
+  if (command && n < (int)sizeof(b)) n += snprintf(b + n, sizeof(b) - n, ",\"command\":\"%s\"", command);
+  if (reason && n < (int)sizeof(b))  n += snprintf(b + n, sizeof(b) - n, ",\"reason\":\"%s\"", reason);
+  if (n < (int)sizeof(b)) snprintf(b + n, sizeof(b) - n, ",\"uptime_s\":%lu}", (unsigned long)(millis() / 1000));
+  Serial.printf("[EVENTO] %s%s%s%s%s\n", name, command ? " comando=" : "", command ? command : "", reason ? " motivo=" : "", reason ? reason : "");
+  mqttPublish(T_EVENTS, b, false);
+}
+
+static void publishGate() {
+  char b[80];
+  snprintf(b, sizeof(b), "{\"state\":\"%s\",\"angle\":%d}", gateName(g_gate), g_angle);
+  if (mqttPublish(T_GATE, b, true)) g_pubGate = (int)g_gate;
+}
+
+static void publishLeds() {
+  char b[32];
+  if (g_pubGreen != (int)g_ledGreen) {
+    snprintf(b, sizeof(b), "{\"state\":%s}", g_ledGreen ? "true" : "false");
+    if (mqttPublish(T_GREEN, b, true)) g_pubGreen = (int)g_ledGreen;
+  }
+  if (g_pubRed != (int)g_ledRed) {
+    snprintf(b, sizeof(b), "{\"state\":%s}", g_ledRed ? "true" : "false");
+    if (mqttPublish(T_RED, b, true)) g_pubRed = (int)g_ledRed;
+  }
+}
+
+static void publishSafety() {
+  const int code = safetyCode();
+  char dist[24] = "";
+  if (g_distValid) snprintf(dist, sizeof(dist), ",\"distance_cm\":%.1f", g_distance);
+  char b[220];
+  if (code == 2)
+    snprintf(b, sizeof(b), "{\"state\":\"fault\",\"sensor_installed\":true,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"Falha de leitura do HC-SR04 (sem eco)\"}");
+  else if (code == 1)
+    snprintf(b, sizeof(b), "{\"state\":\"obstacle\",\"sensor_installed\":true,\"obstacle\":true,\"close_permitted\":false%s,\"detail\":\"Obstaculo detectado pelo HC-SR04\"}", dist);
+  else
+    snprintf(b, sizeof(b), "{\"state\":\"free\",\"sensor_installed\":true,\"obstacle\":false,\"close_permitted\":true%s,\"detail\":\"Area livre (HC-SR04)\"}", dist);
+  if (mqttPublish(T_SAFETY, b, true)) g_pubSafety = code;
+}
+
+static void publishSensor(uint32_t now) {
+  char b[64];
+  if (g_distValid) snprintf(b, sizeof(b), "{\"distance_cm\":%.1f,\"valid\":true}", g_distance);
+  else             snprintf(b, sizeof(b), "{\"distance_cm\":null,\"valid\":false}");
+  if (mqttPublish(T_SENSOR, b, false)) {          // leitura ao vivo: nunca retida
+    g_pubValid = g_distValid ? 1 : 0;
+    g_pubDist = g_distValid ? g_distance : -1000;
+    g_lastSensorPubMs = now;
+  }
+}
+
+static void publishHeartbeat(uint32_t now) {
+  char ip[20];
+  strlcpy(ip, WiFi.localIP().toString().c_str(), sizeof(ip));
+  char b[160];
+  snprintf(b, sizeof(b), "{\"online\":true,\"ip\":\"%s\",\"rssi\":%d,\"uptime_s\":%lu,\"fw\":\"%s\"}",
+           ip, (int)WiFi.RSSI(), (unsigned long)(now / 1000), FW_VERSION);
+  if (mqttPublish(T_ESP, b, true)) g_lastHeartbeatMs = now;
+}
+
+// =====================================================================================
+//  Tarefa de rede: Wi-Fi + NTP + MQTT/TLS. Nunca bloqueia o loop principal.
+// =====================================================================================
+static WiFiClientSecure g_secure;
+static PubSubClient     g_mqtt(g_secure);
+
+static const char* mqttStateText(int rc) {
+  switch (rc) {
+    case -4: return "tempo esgotado esperando resposta do broker";
+    case -3: return "conexao perdida";
+    case -2: return "falha ao abrir conexao TCP/TLS (host, porta, certificado ou horario)";
+    case -1: return "desconectado";
+    case 1:  return "protocolo recusado";
+    case 2:  return "client ID recusado";
+    case 3:  return "broker indisponivel";
+    case 4:  return "usuario ou senha INVALIDOS";
+    case 5:  return "NAO AUTORIZADO (verifique usuario/ACL no EMQX)";
+    default: return "erro desconhecido";
+  }
+}
+
+static void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
+  if (strcmp(topic, T_COMMAND) != 0) return;
+  InMsg m;
+  const size_t n = length < sizeof(m.payload) - 1 ? length : sizeof(m.payload) - 1;
+  memcpy(m.payload, payload, n);
+  m.payload[n] = '\0';
+  Serial.printf("[MQTT] Mensagem recebida em %s: %s\n", topic, m.payload);
+  xQueueSend(g_qIn, &m, 0);
+}
+
+static bool timeIsValid() { return time(nullptr) > 1700000000; }   // depois de nov/2023 = relógio sincronizado
+
+static void netTask(void*) {
+  bool wasWifi = false, ntpStarted = false, ntpWarned = false;
+  uint32_t wifiLostAt = 0, nextMqttAttempt = 0, backoff = MQTT_BACKOFF_MIN, lastNtpLog = 0;
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  Serial.printf("[WIFI] Conectando ao Wi-Fi \"%s\"...\n", WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  wifiLostAt = millis();
+
+#if TLS_INSECURE_DEBUG
+  g_secure.setInsecure();
+  Serial.println("[AVISO] TLS_INSECURE_DEBUG=1: o certificado do servidor NAO esta sendo validado. Use apenas para diagnostico!");
+#else
+  g_secure.setCACert(EMQX_CA_CERT);
+#endif
+  g_secure.setHandshakeTimeout(8);
+  g_secure.setTimeout(5);
+  g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  g_mqtt.setCallback(onMqttMessage);
+  g_mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
+  g_mqtt.setSocketTimeout(5);
+  g_mqtt.setBufferSize(512);
+
+  for (;;) {
+    const uint32_t now = millis();
+    const bool wifiOk = (WiFi.status() == WL_CONNECTED);
+
+    // ---- Wi-Fi ----
+    if (wifiOk && !wasWifi) {
+      Serial.printf("[WIFI] Wi-Fi conectado. IP: %s | RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+      g_wifiUp = true;
+      if (!ntpStarted) {
+        configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+        ntpStarted = true;
+        Serial.println("[NTP] Sincronizando horario (necessario para validar o certificado TLS)...");
+      }
+    } else if (!wifiOk && wasWifi) {
+      Serial.println("[WIFI] ERRO: Wi-Fi desconectado. Tentando reconectar...");
+      g_wifiUp = false;
+      g_mqttConnected = false;
+      g_mqtt.disconnect();          // derruba o socket antigo para reconectar do zero quando o Wi-Fi voltar
+      g_secure.stop();
+      wifiLostAt = now;
+    }
+    if (!wifiOk && (now - wifiLostAt) > WIFI_RETRY_MS) {
+      Serial.println("[WIFI] Ainda sem Wi-Fi; reiniciando a tentativa de conexao...");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      wifiLostAt = now;
+    }
+    wasWifi = wifiOk;
+
+    // ---- MQTT ----
+    if (wifiOk) {
+#if TLS_INSECURE_DEBUG
+      const bool timeOk = true;
+#else
+      const bool timeOk = timeIsValid();
+      if (!timeOk && (now - lastNtpLog) > 5000) {
+        Serial.println("[NTP] Aguardando sincronizacao de horario...");
+        lastNtpLog = now;
+        ntpWarned = true;
+      }
+      if (timeOk && ntpWarned) { Serial.println("[NTP] Horario sincronizado."); ntpWarned = false; }
+#endif
+      if (g_mqtt.connected()) {
+        g_mqtt.loop();
+        OutMsg m;
+        while (xQueueReceive(g_qOut, &m, 0) == pdTRUE) {
+          if (!g_mqtt.publish(m.topic, m.payload, m.retain)) Serial.printf("[MQTT] Falha ao publicar em %s\n", m.topic);
+        }
+      } else {
+        if (g_mqttConnected) {
+          g_mqttConnected = false;
+          Serial.printf("[MQTT] ERRO: conexao MQTT perdida (%s).\n", mqttStateText(g_mqtt.state()));
+          nextMqttAttempt = now + MQTT_BACKOFF_MIN;
+        }
+        // descarta publicações antigas: o loop republica tudo ao reconectar
+        OutMsg junk; while (xQueueReceive(g_qOut, &junk, 0) == pdTRUE) {}
+
+        if (timeOk && (int32_t)(now - nextMqttAttempt) >= 0) {
+          Serial.printf("[MQTT] Conectando ao MQTT %s:%u (TLS)...\n", MQTT_HOST, (unsigned)MQTT_PORT);
+          const bool ok = g_mqtt.connect(g_clientId, MQTT_USER, MQTT_PASSWORD, T_ESP, 1, true, "{\"online\":false}");
+          if (ok) {
+            Serial.println("[MQTT] MQTT conectado.");
+            backoff = MQTT_BACKOFF_MIN;
+            if (g_mqtt.subscribe(T_COMMAND, 0)) Serial.printf("[MQTT] Inscrito no topico %s\n", T_COMMAND);
+            else Serial.printf("[MQTT] ERRO: nao foi possivel assinar %s\n", T_COMMAND);
+            g_connectSeq++;
+            g_mqttConnected = true;
+          } else {
+            const int rc = g_mqtt.state();
+            char tls[100] = "";
+            g_secure.lastError(tls, sizeof(tls));
+            Serial.printf("[MQTT] ERRO de conexao: rc=%d (%s)%s%s\n", rc, mqttStateText(rc), tls[0] ? " | TLS: " : "", tls);
+            Serial.printf("[MQTT] Nova tentativa em %lu s.\n", (unsigned long)(backoff / 1000));
+            nextMqttAttempt = millis() + backoff;
+            backoff = backoff * 2 > MQTT_BACKOFF_MAX ? MQTT_BACKOFF_MAX : backoff * 2;
+          }
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// =====================================================================================
+//  Sensor HC-SR04
+// =====================================================================================
+static float readDistanceOnce() {
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(4);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  const unsigned long us = pulseIn(PIN_ECHO, HIGH, ECHO_TIMEOUT_US);
+  if (us == 0) return -1;                     // sem eco
+  const float cm = us * 0.0343f / 2.0f;
+  if (cm < MIN_VALID_CM || cm > MAX_VALID_CM) return -1;
+  return cm;
+}
+
+static void sensorStep(uint32_t now) {
+  if (now - g_lastSampleMs < SENSOR_PERIOD_MS) return;
+  g_lastSampleMs = now;
+
+  g_win[g_winIdx] = readDistanceOnce();
+  g_winIdx = (g_winIdx + 1) % 3;
+
+  float v[3]; int n = 0;
+  for (int i = 0; i < 3; i++) if (g_win[i] > 0) v[n++] = g_win[i];
+  if (n >= 2) {                                // mediana de 3 leituras (ou média de 2) contra ruído
+    if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
+    if (n == 3) {
+      if (v[1] > v[2]) { float t = v[1]; v[1] = v[2]; v[2] = t; }
+      if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
+      g_distance = v[1];
+    } else g_distance = (v[0] + v[1]) / 2.0f;
+    g_distValid = true;
+    g_lastValidMs = now;
+    if (g_sensorFault) { g_sensorFault = false; Serial.println("[SENSOR] Leitura do HC-SR04 normalizada."); }
+  } else {
+    g_distValid = false;
+    if (!g_sensorFault && (now - g_lastValidMs) >= SENSOR_FAULT_MS) {
+      g_sensorFault = true;
+      Serial.println("[SENSOR] ERRO: HC-SR04 sem eco ha 10 s (fora de alcance ou desconectado). Fechamento bloqueado.");
+      publishEvent("sensor_fault", nullptr, "no_echo");
+    }
+  }
+
+  if (g_distValid) {                           // histerese do obstáculo
+    if (!g_obstacle && g_distance <= OBSTACLE_ON_CM) {
+      g_obstacle = true;
+      Serial.printf("[SENSOR] Obstaculo detectado a %.1f cm.\n", g_distance);
+      publishEvent("obstacle_detected");
+    } else if (g_obstacle && g_distance >= OBSTACLE_OFF_CM) {
+      g_obstacle = false;
+      Serial.printf("[SENSOR] Area livre (%.1f cm).\n", g_distance);
+      publishEvent("obstacle_cleared");
+    }
+  }
+}
+
+// =====================================================================================
+//  Cancela (servo) e LEDs
+// =====================================================================================
+static void updateLeds() {
+  const bool green = (g_gate == G_OPEN);
+  const bool red = !green;
+  if (green != g_ledGreen || red != g_ledRed) {
+    g_ledGreen = green; g_ledRed = red;
+    digitalWrite(PIN_LED_VERDE, green ? HIGH : LOW);
+    digitalWrite(PIN_LED_VERMELHO, red ? HIGH : LOW);
+  }
+}
+
+static void setGate(GateState s) {
+  if (g_gate == s) return;
+  g_gate = s;
+  Serial.printf("[CANCELA] Estado atual: %s (angulo %d)\n", gateNamePt(s), g_angle);
+  updateLeds();
+  publishGate();
+}
+
+static void startOpening() { g_target = ANGLE_OPEN;   setGate(G_OPENING); }
+static void startClosing() { g_target = ANGLE_CLOSED; setGate(G_CLOSING); }
+
+static void gateStep(uint32_t now) {
+  if (g_gate != G_OPENING && g_gate != G_CLOSING) return;
+
+  if (g_gate == G_CLOSING && (g_obstacle || g_sensorFault)) {      // proteção durante o fechamento
+    Serial.println("[CANCELA] Obstaculo/falha durante o fechamento: parando e reabrindo.");
+    publishEvent("close_aborted", "CLOSE", g_sensorFault ? "sensor_fault" : "obstacle");
+    startOpening();
+    return;
+  }
+  if (now - g_lastStepMs < SERVO_STEP_MS) return;
+  g_lastStepMs = now;
+
+  if (g_angle < g_target)      g_angle = (g_angle + SERVO_STEP_DEG > g_target) ? g_target : g_angle + SERVO_STEP_DEG;
+  else if (g_angle > g_target) g_angle = (g_angle - SERVO_STEP_DEG < g_target) ? g_target : g_angle - SERVO_STEP_DEG;
+  g_servo.write(g_angle);
+
+  if (g_angle == g_target) setGate(g_gate == G_OPENING ? G_OPEN : G_CLOSED);
+}
+
+// =====================================================================================
+//  Comandos MQTT
+// =====================================================================================
+// Aceita {"command":"OPEN", ...} (formato do dashboard) ou o texto puro OPEN / CLOSE.
+static bool parseCommand(const char* in, char* out, size_t outSize) {
+  char buf[160];
+  strlcpy(buf, in, sizeof(buf));
+  const char* p = strstr(buf, "\"command\"");
+  if (p) {
+    p += 9;
+    while (*p && *p != ':') p++;
+    if (*p == ':') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i < outSize - 1) { out[i++] = (char)toupper((unsigned char)*p); p++; }
+    out[i] = '\0';
+    return i > 0;
+  }
+  p = buf;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '"') p++;
+  if (*p == '{' || *p == '[') return false;     // JSON sem o campo "command": inválido
+  size_t i = 0;
+  while (*p && *p != '"' && *p != ' ' && *p != '\r' && *p != '\n' && i < outSize - 1) { out[i++] = (char)toupper((unsigned char)*p); p++; }
+  out[i] = '\0';
+  return i > 0;
+}
+
+static void handleCommand(const char* payload) {
+  char cmd[16];
+  if (!parseCommand(payload, cmd, sizeof(cmd))) {
+    Serial.println("[CMD] Comando ignorado: payload vazio ou invalido.");
+    publishEvent("command_invalid");
+    return;
+  }
+  if (strcmp(cmd, "OPEN") == 0) {
+    Serial.println("[CMD] Comando recebido: OPEN");
+    publishEvent("command_received", "OPEN");
+    if (g_gate == G_OPEN || g_gate == G_OPENING) { publishEvent("already_open", "OPEN"); publishGate(); }
+    else startOpening();
+  } else if (strcmp(cmd, "CLOSE") == 0) {
+    Serial.println("[CMD] Comando recebido: CLOSE");
+    publishEvent("command_received", "CLOSE");
+    if (g_sensorFault)      { Serial.println("[CMD] CLOSE recusado: falha do sensor."); publishEvent("close_rejected", "CLOSE", "sensor_fault"); }
+    else if (g_obstacle)    { Serial.println("[CMD] CLOSE recusado: obstaculo.");        publishEvent("close_rejected", "CLOSE", "obstacle"); }
+    else if (g_gate == G_CLOSED || g_gate == G_CLOSING) { publishEvent("already_closed", "CLOSE"); publishGate(); }
+    else startClosing();
+  } else {
+    Serial.println("[CMD] Comando desconhecido (esperado OPEN ou CLOSE).");
+    publishEvent("command_unknown");
+  }
+}
+
+// =====================================================================================
+//  setup / loop
+// =====================================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.println("=== Iniciando sistema: Cancela IoT IFPA Braganca ===");
+  Serial.printf("Firmware %s | HC-SR04 TRIG=%d ECHO=%d | Servo=%d | LED verde=%d vermelho=%d\n",
+                FW_VERSION, PIN_TRIG, PIN_ECHO, PIN_SERVO, PIN_LED_VERDE, PIN_LED_VERMELHO);
+
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_LED_VERDE, OUTPUT);
+  pinMode(PIN_LED_VERMELHO, OUTPUT);
+  digitalWrite(PIN_TRIG, LOW);
+  digitalWrite(PIN_LED_VERDE, LOW);
+  digitalWrite(PIN_LED_VERMELHO, HIGH);          // vermelho aceso: cancela fechada
+
+  ESP32PWM::allocateTimer(0);
+  g_servo.setPeriodHertz(50);
+  g_servo.attach(PIN_SERVO, 500, 2400);
+  g_servo.write(ANGLE_CLOSED);                   // posição inicial assumida: FECHADA
+  Serial.printf("[CANCELA] Estado atual: FECHADA (posicao inicial assumida, angulo %d)\n", ANGLE_CLOSED);
+
+  snprintf(g_clientId, sizeof(g_clientId), "ifpa-esp32-%012llX", (unsigned long long)ESP.getEfuseMac());
+  Serial.printf("[MQTT] Client ID do ESP32: %s\n", g_clientId);
+
+  g_qOut = xQueueCreate(16, sizeof(OutMsg));
+  g_qIn  = xQueueCreate(4, sizeof(InMsg));
+  g_lastValidMs = millis();
+
+  xTaskCreate(netTask, "net", 12288, nullptr, 1, nullptr);   // Wi-Fi + MQTT em segundo plano
+}
+
+void loop() {
+  const uint32_t now = millis();
+
+  sensorStep(now);
+
+  InMsg in;
+  while (xQueueReceive(g_qIn, &in, 0) == pdTRUE) handleCommand(in.payload);
+
+  gateStep(now);
+
+  // Reconectou ao broker: invalida o que já foi publicado e reenvia tudo (estado, LEDs, segurança, sensor).
+  if (g_connectSeq != g_seenConnectSeq) {
+    g_seenConnectSeq = g_connectSeq;
+    g_pubGate = g_pubGreen = g_pubRed = g_pubSafety = g_pubValid = -1;
+    g_lastHeartbeatMs = now - HEARTBEAT_MS;
+    g_lastSensorPubMs = now - SENSOR_PUB_MAX_MS;
+    publishEvent("esp32_connected");
+  }
+
+  if (g_mqttConnected) {
+    if (g_pubGate != (int)g_gate) publishGate();
+    publishLeds();
+    if (g_pubSafety != safetyCode()) publishSafety();
+
+    const uint32_t since = now - g_lastSensorPubMs;
+    const bool validChanged = g_pubValid != (g_distValid ? 1 : 0);
+    const bool moved = g_distValid && fabsf(g_distance - g_pubDist) >= SENSOR_PUB_DELTA;
+    if (since >= SENSOR_PUB_MAX_MS || validChanged || (moved && since >= SENSOR_PUB_MIN_MS)) publishSensor(now);
+
+    if (now - g_lastHeartbeatMs >= HEARTBEAT_MS) publishHeartbeat(now);
+  }
+
+  if (now - g_lastSerialMs >= SERIAL_REPORT_MS) {
+    g_lastSerialMs = now;
+    if (g_distValid) Serial.printf("[SENSOR] Distancia: %.1f cm | Obstaculo: %s", g_distance, g_obstacle ? "SIM" : "nao");
+    else             Serial.printf("[SENSOR] Distancia: sem eco | Falha: %s", g_sensorFault ? "SIM" : "nao");
+    Serial.printf(" | Cancela: %s | LED verde: %s vermelho: %s | Wi-Fi: %s | MQTT: %s\n",
+                  gateNamePt(g_gate), g_ledGreen ? "on" : "off", g_ledRed ? "on" : "off",
+                  g_wifiUp ? "ok" : "OFF", g_mqttConnected ? "ok" : "OFF");
+  }
+
+  delay(2);
+}
