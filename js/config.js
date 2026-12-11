@@ -7,9 +7,10 @@ export const TOPICS = {
   red: "cancela/led_vermelho/estado",
   esp: "esp32/status",
   events: "cancela/eventos",
-  safety: "cancela/seguranca/estado"
+  safety: "cancela/seguranca/estado",
+  mode: "cancela/modo"               // AUTO | MANUAL (ESP32 -> dashboard). O dashboard troca o modo enviando AUTO/MANUAL em cancela/comando
 };
-export const SUBSCRIPTIONS = [TOPICS.gate, TOPICS.motion, TOPICS.green, TOPICS.red, TOPICS.esp, TOPICS.events, TOPICS.safety];
+export const SUBSCRIPTIONS = [TOPICS.gate, TOPICS.motion, TOPICS.green, TOPICS.red, TOPICS.esp, TOPICS.events, TOPICS.safety, TOPICS.mode];
 
 // Parâmetros do broker (NÃO são segredos). Usuário e senha NUNCA ficam neste arquivo.
 export const BROKER_DEFAULTS = {
@@ -34,6 +35,7 @@ export const defaultState = () => ({
   gate: "Indisponível", gateRaw: null, gateAt: null,
   green: null, red: null, greenAt: null, redAt: null,
   esp: null, espInfo: null, lastLive: null,
+  mode: null, modeAt: null,
   distance: null, distanceValid: null, sensorAt: null, sensorLiveAt: null,
   safety: {state:"unknown", obstacle:null, sensorInstalled:false, closePermitted:false, detail:"Nenhum dispositivo de proteção confirmado"}
 });

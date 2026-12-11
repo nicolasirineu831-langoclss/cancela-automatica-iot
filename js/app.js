@@ -1,5 +1,5 @@
 import { TOPICS, SUBSCRIPTIONS, BROKER_DEFAULTS, TIMING, defaultState } from "./config.js";
-import { parsePayload, parseDistance, parseGate, parseLed, parseEspStatus, parseSafety, parseEvent, fmtAge } from "./parsers.js";
+import { parsePayload, parseDistance, parseGate, parseLed, parseEspStatus, parseSafety, parseEvent, parseMode, fmtAge } from "./parsers.js";
 
 const $ = id => document.getElementById(id);
 const setText = (id, v) => { const el = $(id); if (el) el.textContent = v; };
@@ -89,6 +89,13 @@ function render(){
   let lText="Desconhecidos",lKind="unknown";
   if(live&&state.green!==null&&state.red!==null){if(state.green&&!state.red){lText="Verde ligado";lKind="good"}else if(state.red&&!state.green){lText="Vermelho ligado";lKind="danger"}else if(state.green&&state.red){lText="Ambos ligados";lKind="warn"}else{lText="Ambos desligados";lKind="warn"}}
   setText("ledChipText",lText);setDot("ledChipDot",lKind);
+  // Modo (automático/manual)
+  const modeLabel=live&&state.mode?(state.mode==="AUTO"?"Automático":"Manual"):"Desconhecido";
+  setText("modeChipText",modeLabel);setDot("modeChipDot",live&&state.mode?(state.mode==="AUTO"?"good":"warn"):"unknown");
+  setText("modeBtn",live&&state.mode?`⟳ Modo ${modeLabel} — tocar para mudar`:"⟳ Modo: aguardando o ESP32");
+  setText("autoModeTag",live&&state.mode?`MODO ${modeLabel.toUpperCase()}`:"MODO DESCONHECIDO");
+  const tg=$("automationToggle");if(tg){tg.checked=live&&state.mode==="AUTO";tg.disabled=!brokerUp}
+  setText("automationStatus",live&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta o carro, abre a cancela e fecha depois que ele passa. ABRIR/FECHAR também funcionam.":"Manual: a cancela só abre e fecha pelos botões do app."):"Modo desconhecido: aguardando o ESP32.");
   // ESP32
   const ev=espView();setText("espState",ev.text);setText("espChipText",ev.text);setText("lastSeen",ev.detail);setText("mqttEspStatus",ev.text);setDot("espChipDot",ev.kind);
   setText("deviceCount",live?"1":"0");
@@ -178,9 +185,15 @@ function handleMessage(topic,raw,packet){
     const prevState=state.safety.state;state.safety=parseSafety(data);
     if(prevState!==state.safety.state)addEvent("Estado de segurança","Proteção",state.safety.state==="free"?"Área livre confirmada":state.safety.state==="obstacle"?"Obstáculo detectado":state.safety.state==="fault"?"Falha no sensor":"Proteção não confirmada",state.safety.state==="free"?"good":"danger");
   }
+  else if(topic===TOPICS.mode){
+    const m=parseMode(data);
+    if(m===null)bad="modo não reconhecido (esperado AUTO ou MANUAL)";
+    else{const old=state.mode;state.mode=m;state.modeAt=now;if(old!==m)addEvent("Modo de operação","ESP32",m==="AUTO"?"Automático":"Manual","info");
+      if(!retained&&pending&&pending.status==="waiting"&&pending.command===m)resolvePending("ack","modo confirmado pelo ESP32")}
+  }
   else if(topic===TOPICS.events){
     const e=parseEvent(data),n=e.name.toLowerCase();
-    addEvent("Evento do dispositivo","ESP32",e.text,/fault|falha|reject|abort|error/.test(n)?"danger":/connected|ready/.test(n)?"good":"info");
+    addEvent("Evento do dispositivo","ESP32",e.text,/fault|falha|reject|abort|error/.test(n)?"danger":/connected|ready|auto_/.test(n)?"good":"info");
     if(!retained&&pending&&pending.status==="waiting"){
       if(n==="command_received"&&(!e.command||e.command===pending.command))resolvePending("ack","comando recebido pelo firmware");
       else if(/reject/.test(n))resolvePending("rejected",e.text);
@@ -238,7 +251,7 @@ function publishCommand(command){
   const payload=JSON.stringify({command,source:"dashboard-ifpa",timestamp:new Date().toISOString()});
   startPending(command);
   client.publish(TOPICS.command,payload,{qos:1,retain:false},err=>{
-    const label=command==="OPEN"?"ABRIR":"FECHAR";
+    const label={OPEN:"ABRIR",CLOSE:"FECHAR",AUTO:"modo AUTOMÁTICO",MANUAL:"modo MANUAL"}[command]||command;
     if(err){resolvePending("failed",err.message);setText("commandFeedback",commandDiagText())}
     else setText("commandFeedback",`Comando ${label} publicado no broker. Aguardando confirmação do ESP32...`);
     recordMessage(err?"ERRO":"ENVIADO",TOPICS.command,err?`${err.message} — ${payload}`:payload);
@@ -278,7 +291,8 @@ $("saveConfig").addEventListener("click",()=>{const c=readConfig();delete c.pass
 $("clearMessages").addEventListener("click",()=>{messages.length=0;recordMessage("SISTEMA","visualização","Lista limpa")});
 $("clearHistory").addEventListener("click",()=>{if(confirm("Limpar o histórico desta sessão?")){events.length=0;renderEvents()}});
 $("historySearch").addEventListener("input",e=>{const q=e.target.value.toLowerCase();const filtered=events.filter(x=>JSON.stringify(x).toLowerCase().includes(q));$("historyRows").innerHTML=filtered.length?filtered.map(eventRow).join(""):'<tr><td colspan="4" class="empty">Nenhum resultado.</td></tr>'});
-$("automationToggle").addEventListener("change",e=>{if(e.target.checked){e.target.checked=false;toast("Automação não habilitada: a proteção física ainda não foi validada.")}$("automationStatus").textContent="Automação permanece desabilitada por segurança."});
+$("automationToggle").addEventListener("change",e=>{publishCommand(e.target.checked?"AUTO":"MANUAL");render()});
+$("modeBtn").addEventListener("click",()=>{if(!isLive()||!state.mode){toast("Aguardando o ESP32 informar o modo atual.");return}publishCommand(state.mode==="AUTO"?"MANUAL":"AUTO")});
 $("resetUi").addEventListener("click",()=>{if(confirm("Restaurar os parâmetros visuais?")){localStorage.removeItem("ifpa-mqtt-config");location.reload()}});
 $("topicList").innerHTML=SUBSCRIPTIONS.map(t=>`<div class="topic">${esc(t)}</div>`).join("");
 

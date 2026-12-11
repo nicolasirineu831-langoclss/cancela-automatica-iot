@@ -87,6 +87,14 @@ export function parseSafety(data) {
   return { state: normalized, obstacle, sensorInstalled: installed, closePermitted: permitted, detail };
 }
 
+// Modo de operação: {"mode":"AUTO"} | "MANUAL" | "automatico" ...  (null = não reconhecido)
+export function parseMode(data) {
+  const s = String(pick(data, ["mode", "modo", "state"]) ?? "").trim().toLowerCase();
+  if (["auto", "automatico", "automático", "automatic"].includes(s)) return "AUTO";
+  if (["manual"].includes(s)) return "MANUAL";
+  return null;
+}
+
 export function parseEvent(data) {
   if (isObj(data)) {
     const name = String(data.event ?? JSON.stringify(data));
