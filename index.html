@@ -57,6 +57,7 @@
           <span class="status-chip"><i id="espChipDot"></i> ESP32 <b id="espChipText">Desconhecido</b></span>
           <span class="status-chip"><i id="sensorChipDot"></i> SENSOR <b id="sensorChipText">Sem leitura</b></span>
           <span class="status-chip"><i id="gateChipDot"></i> CANCELA <b id="gateChipText">Indisponível</b></span>
+          <span class="status-chip"><i id="modeChipDot"></i> MODO <b id="modeChipText">Desconhecido</b></span>
           <span class="status-chip"><i id="ledChipDot"></i> LEDs <b id="ledChipText">Desconhecidos</b></span>
           <span class="status-chip"><i id="safetyChipDot"></i> SEGURANÇA <b id="safetyChipText">Desconhecida</b></span>
           <span class="status-chip device-count">Dispositivos online: <b id="deviceCount">0</b></span>
@@ -67,6 +68,7 @@
             <div class="gate-visual gate-visual-large"><div class="gate-post"></div><div class="gate-arm" id="gateArm"><span></span><span></span><span></span><span></span></div><div class="gate-base"></div><div class="road"></div></div>
             <div class="gate-caption"><span>Representação ilustrativa — não substitui sensores físicos.</span><b id="gateState">Indisponível</b></div>
             <div class="quick-controls"><button class="action-btn open" data-command="OPEN">↑ ABRIR</button><button class="action-btn close" data-command="CLOSE">↓ FECHAR</button></div>
+            <button class="secondary full-btn" id="modeBtn" type="button" style="margin-top:10px">⟳ Modo: aguardando o ESP32</button>
             <p class="notice warning" id="safetyAlert" role="status">Segurança desconhecida: fechamento bloqueado até existir confirmação de um dispositivo de proteção adequado.</p>
           </article>
           <article class="panel quick-panel">
@@ -83,7 +85,7 @@
       </section>
 
       <section class="page" id="page-controle">
-        <div class="page-intro"><p class="eyebrow red">OPERAÇÃO</p><h2>Controle manual</h2><p class="muted">Envie comandos ao ESP32 e aguarde a confirmação de estado.</p></div>
+        <div class="page-intro"><p class="eyebrow red">OPERAÇÃO</p><h2>Controle manual</h2><p class="muted">Levante e abaixe a cancela pelo app. Funciona nos dois modos; o fechamento é recusado se houver algo à frente do sensor.</p></div>
         <div class="control-layout">
           <article class="panel"><p class="eyebrow">ESTADO ATUAL</p><h3 id="controlGateState">Indisponível</h3><p class="muted">Estado reportado em <span id="controlUpdated">—</span></p><div class="control-buttons"><button class="action-btn open" data-command="OPEN">↑ Abrir cancela</button><button class="action-btn close" data-command="CLOSE">↓ Fechar cancela</button></div><p class="notice">Não opere o mecanismo real sem supervisão, dispositivos de proteção apropriados e validação presencial do sistema.</p></article>
           <article class="panel"><p class="eyebrow">RETORNO DO SISTEMA</p><h3>Fila de comandos</h3><div id="commandFeedback" class="empty">Nenhum comando enviado.</div></article>
@@ -102,8 +104,8 @@
       </section>
 
       <section class="page" id="page-automacao">
-        <div class="page-intro"><p class="eyebrow red">REGRAS DO SISTEMA</p><h2>Automação</h2><p class="muted">Configuração demonstrativa; a lógica de segurança deve ser validada no controlador físico.</p></div>
-        <article class="panel narrow"><div class="panel-title"><div><p class="eyebrow">MODO AUTOMÁTICO</p><h3>Automação da cancela</h3></div><span class="mode-tag">DESABILITADA POR PADRÃO</span></div><label class="switch-row"><span><b>Permitir automação</b><small>Somente habilite após validação presencial por responsável técnico.</small></span><input type="checkbox" id="automationToggle"></label><div class="notice warning">O sensor de movimento atual não comprova presença de veículo nem protege contra esmagamento. A proteção deve ser física, validada e executada no controlador; até isso ser comprovado, o fechamento permanece bloqueado no dashboard e no firmware de exemplo.</div><p id="automationStatus" class="muted">Automação desabilitada.</p></article>
+        <div class="page-intro"><p class="eyebrow red">REGRAS DO SISTEMA</p><h2>Automação</h2><p class="muted">Automático: o sensor HC-SR04 detecta o carro, abre a cancela e fecha depois que ele passa. Manual: só pelos botões do app. O modo fica salvo no ESP32.</p></div>
+        <article class="panel narrow"><div class="panel-title"><div><p class="eyebrow">MODO AUTOMÁTICO</p><h3>Automação da cancela</h3></div><span class="mode-tag" id="autoModeTag">MODO DESCONHECIDO</span></div><label class="switch-row"><span><b>Modo automático</b><small>Ligado: abre ao detectar o carro e fecha depois que ele passa. Desligado: modo manual.</small></span><input type="checkbox" id="automationToggle"></label><div class="notice warning">Com um único sensor, o sistema só sabe que há algo à frente. A cancela fecha quando a área fica livre por 5 s e reabre se algo aparecer durante o fechamento. Para manter a cancela aberta, use o modo manual. O HC-SR04 serve para a maquete e não substitui sensores de segurança certificados.</div><p id="automationStatus" class="muted">Modo desconhecido: aguardando o ESP32.</p></article>
       </section>
 
       <section class="page" id="page-mqtt">
