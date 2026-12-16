@@ -1,0 +1,8 @@
+{
+  "name": "Cancela Automática IoT - IFPA",
+  "short_name": "Cancela IoT",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#101114",
+  "theme_color": "#101114"
+}
