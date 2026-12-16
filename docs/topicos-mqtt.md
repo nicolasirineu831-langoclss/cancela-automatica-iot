@@ -1,23 +1,21 @@
-# Contrato de tópicos MQTT
+# Contrato MQTT v2.3.0
 
-Os nomes e formatos abaixo são idênticos em `js/config.js` (dashboard) e `esp32/firmware/firmware.ino` (firmware).
-Se mudar um tópico, mude nos dois lugares.
+Prefixo de todos os tópicos: `ifpa/braganca/info25/cancela-nicolas831`. Acrescente cada sufixo da tabela ao prefixo, com uma barra. Site: MQTT.js por WSS em broker.hivemq.com:8884/mqtt. ESP32: PubSubClient TCP em broker.hivemq.com:1883.
 
-| Tópico | Direção | Retido | Payload |
+| Sufixo | Direção | Retenção | Payload |
 |---|---|---|---|
-| `cancela/comando` | Dashboard → ESP32 | não | `{"command":"OPEN"}` ou `{"command":"CLOSE"}` (o dashboard também envia `source` e `timestamp`). O firmware aceita também o texto puro `OPEN` / `CLOSE`. |
-| `cancela/estado` | ESP32 → Dashboard | sim | `{"state":"CLOSED\|OPENING\|OPEN\|CLOSING","angle":90}` |
-| `cancela/sensor` | ESP32 → Dashboard | não | `{"distance_cm":23.4,"valid":true}` ou `{"distance_cm":null,"valid":false}` (sem eco). O dashboard também aceita um número puro (`23.4`). |
-| `cancela/led_verde/estado` | ESP32 → Dashboard | sim | `{"state":true}` / `{"state":false}` (estado real do pino) |
-| `cancela/led_vermelho/estado` | ESP32 → Dashboard | sim | `{"state":true}` / `{"state":false}` |
-| `esp32/status` | ESP32 → Dashboard | sim | `{"online":true,"ip":"...","rssi":-58,"uptime_s":120,"fw":"2.2.0"}` a cada 10 s. Last Will (broker publica se o ESP32 cair): `{"online":false}` |
-| `cancela/eventos` | ESP32 → Dashboard | não | `{"event":"command_received","command":"OPEN","uptime_s":12}`. Eventos: `esp32_connected`, `command_received`, `command_invalid`, `command_unknown`, `already_open`, `already_closed`, `close_rejected` (com `reason`), `close_aborted`, `obstacle_detected`, `obstacle_cleared`, `sensor_fault`. |
-| `cancela/seguranca/estado` | ESP32 → Dashboard | sim | `{"state":"unknown","sensor_installed":false,"obstacle":null,"close_permitted":false,"detail":"HC-SR04 mede aproximacao; protecao da area de movimento nao instalada"}` |
+| comando | site → ESP32 | não, QoS1 | JSON com command, request_id, session, issued_uptime_s |
+| estado | ESP32 → site | sim | {"state":"OPEN","angle":0} |
+| sensor | ESP32 → site | não | {"distance_cm":23.4,"valid":true} |
+| led_verde/estado | ESP32 → site | sim | {"state":true} |
+| led_vermelho/estado | ESP32 → site | sim | {"state":false} |
+| esp32/status | ESP32 → site | sim | {"online":true,"uptime_s":120,"session":"ABCDEF1234567890-00000001","fw":"2.3.0"} |
+| eventos | ESP32 → site | não | {"event":"command_accepted","command":"OPEN","request_id":"id-original","session":"sessao-original","reason":"opening_requested"} |
+| seguranca/estado | ESP32 → site | sim | desconhecida, sem permissão de fechamento |
+| modo | ESP32 → site | sim | {"mode":"AUTO"} ou {"mode":"MANUAL"} |
 
-## Regras de interpretação no dashboard
+O comando deve usar a sessão atual recebida em heartbeat não retido e tempo de atividade estimado a partir de uptime_s (não depende de NTP). Sessões antigas, payloads inválidos e comandos fora da janela de validade são rejeitados; pequenos reenvios do mesmo ID recebem o resultado em cache. O site usa o mesmo ID e sessão na confirmação. Texto puro e JSON antigos sem identificação não são mais aceitos.
 
-- **Valor retido não é valor ao vivo.** Mensagens retidas entregues ao assinar mostram o último estado conhecido, mas só mensagens não retidas provam que o ESP32 está falando agora. Sem mensagens ao vivo por 25 s, o dashboard mostra o ESP32 como "Sem resposta" e marca cancela, LEDs e sensor como desatualizados.
-- Leitura do sensor sem atualização por 8 s é mostrada como "Sensor sem resposta".
-- Nesta montagem, FECHAR permanece bloqueado no dashboard e no firmware. O HC-SR04 atual não monitora a zona de movimento.
-- Nunca publique `cancela/comando` com a flag *retain*: o ESP32 repetiria o comando a cada reconexão.
-- Configure ACLs no EMQX: o usuário do dashboard só precisa publicar em `cancela/comando` e assinar os demais; o usuário do ESP32 faz o inverso.
+O Last Will publica {"online":false}. O heartbeat online é periódico (5 s); dados antigos retidos não habilitam controles. Sem heartbeat por 25 s, comandos ficam bloqueados. O firmware publica estados completos periodicamente, além das mudanças.
+
+CLOSE continua recusado pelo firmware; OPEN solicita a abertura comandada do servo e não comprova posição mecânica.
