@@ -16,7 +16,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/responsive.css">
-  <script src="https://unpkg.com/mqtt@5.14.1/dist/mqtt.min.js"></script>
+  <script src="./vendor/mqtt.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -114,7 +114,7 @@
           <article class="panel"><div class="panel-title"><h3>Parâmetros do broker</h3><span class="mode-tag">WSS RECOMENDADO</span></div>
             <form id="mqttForm" class="form-grid">
               <label class="wide">Broker Host<input id="host" placeholder="broker.exemplo.com" autocomplete="off"></label>
-              <label>Porta WebSocket<input id="port" type="number" value="8084"></label>
+              <label>Porta WebSocket<input id="port" type="number" value="8884"></label>
               <label>Protocolo<select id="protocol"><option value="wss">WSS (seguro)</option><option value="ws">WS (somente testes locais)</option></select></label>
               <label class="wide">Caminho WebSocket<input id="path" value="/mqtt"></label>
               <label>Client ID<input id="clientId" autocomplete="off"></label>

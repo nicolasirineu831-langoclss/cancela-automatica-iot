@@ -1,4 +1,4 @@
-const CACHE_NAME = "cancela-iot-pwa-v7";
+const CACHE_NAME = "cancela-iot-pwa-v8";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const APP_SHELL = [
   "./js/app.js",
   "./js/config.js",
   "./js/parsers.js",
+  "./vendor/mqtt.min.js",
   "./assets/images/logo-ifpa.jpg",
   "./assets/icons/icon-192.png",
   "./assets/icons/icon-512.png",
@@ -29,7 +30,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
+      Promise.all(keys.filter((key) => key.startsWith("cancela-iot-pwa-") && key !== CACHE_NAME).map((key) => caches.delete(key)))
     )
   );
   self.clients.claim();
@@ -48,6 +49,6 @@ self.addEventListener("fetch", (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request).then((cached) => cached || caches.match("./index.html")))
+      .catch(() => caches.match(request).then((cached) => cached || (request.mode === "navigate" ? caches.match("./index.html") : Response.error())))
   );
 });
