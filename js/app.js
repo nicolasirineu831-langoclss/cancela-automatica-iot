@@ -1,6 +1,8 @@
 import { TOPICS, SUBSCRIPTIONS, BROKER_DEFAULTS, TIMING, defaultState } from "./config.js";
 import { parsePayload, parseDistance, parseGate, parseLed, parseEspStatus, parseSafety, parseEvent, parseMode, fmtAge } from "./parsers.js";
 
+import { brokerURL, clientId, makeCommand, matchResult } from "./protocol.js";
+
 const $ = id => document.getElementById(id);
 const setText = (id, v) => { const el = $(id); if (el) el.textContent = v; };
 const state = defaultState();
@@ -8,7 +10,7 @@ const events = [], messages = [];
 const topicStats = {};            // último recebimento por tópico (diagnóstico)
 let client = null, toastTimer = null, brokerUp = false, pending = null;
 const titles = {dashboard:"Dashboard geral",controle:"Controle manual",monitoramento:"Monitoramento",automacao:"Automação",mqtt:"Conexão MQTT",historico:"Histórico de eventos",config:"Configurações",sobre:"Sobre o projeto"};
-const MQTT_FALLBACK = "https://cdn.jsdelivr.net/npm/mqtt@5.14.1/dist/mqtt.min.js";
+let connectionAttempt = 0;
 
 function toast(message){const el=$("toast");if(!el)return;el.textContent=message;el.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove("show"),3600)}
 function stamp(){return new Date().toLocaleString("pt-BR")}
@@ -29,9 +31,11 @@ function renderEvents(){
 // O ESP32 só é considerado online se o broker estiver conectado, o último status for online=true
 // E tiver chegado mensagem NÃO retida do ESP32 recentemente. Valor retido sozinho não prova nada.
 function isLive(){return brokerUp&&state.esp===true&&state.lastLive!==null&&(Date.now()-state.lastLive)<=TIMING.espLiveMs}
+function commandReady(){return isLive()&&!!state.espSession&&Number.isInteger(state.espInfo?.uptime_s)&&(!pending||pending.status!=="waiting")}
+function topicLive(topic){return isLive()&&topicStats[topic]?.liveAt!=null&&Date.now()-topicStats[topic].liveAt<=TIMING.espLiveMs}
 function sensorFresh(){return isLive()&&state.sensorLiveAt!==null&&(Date.now()-state.sensorLiveAt)<=TIMING.sensorFreshMs}
 function effectiveSafety(){
-  if(isLive())return state.safety;
+  if(topicLive(TOPICS.safety))return state.safety;
   return {state:"unknown",obstacle:null,sensorInstalled:false,closePermitted:false,detail:"ESP32 sem comunicação ao vivo: proteção não confirmada"};
 }
 function closeAllowed(){return false} // Bloqueado nesta montagem: o HC-SR04 mede aproximacao, nao a zona de movimento.
@@ -42,7 +46,7 @@ function espView(){
     if(isLive()){const i=state.espInfo||{};const bits=[i.ip&&`IP ${i.ip}`,i.rssi!=null&&`Wi-Fi ${i.rssi} dBm`,i.fw&&`fw ${i.fw}`].filter(Boolean).join(" · ");return{text:"Conectado",kind:"good",detail:`Última mensagem ao vivo: ${new Date(state.lastLive).toLocaleTimeString("pt-BR")}${bits?" · "+bits:""}`}}
     return{text:"Sem resposta",kind:"warn",detail:state.lastLive?`Sem mensagens ao vivo ${fmtAge(Date.now()-state.lastLive)}`:"Status online está retido no broker, mas nenhuma mensagem ao vivo chegou"};
   }
-  return{text:"Desconhecido",kind:"unknown",detail:"Nenhuma mensagem de esp32/status recebida"};
+  return{text:"Desconhecido",kind:"unknown",detail:"Nenhum heartbeat do ESP32 recebido"};
 }
 
 /* ---------- Renderização ---------- */
@@ -60,15 +64,15 @@ function renderSafety(){
   document.querySelectorAll('[data-command="CLOSE"]').forEach(b=>{b.disabled=!ok;b.title=ok?"Enviar comando de fechamento":"Fechamento bloqueado: falta proteção na zona de movimento da cancela."});
 }
 function render(){
-  const live=isLive(),now=Date.now();
+  const live=isLive(),now=Date.now(),gateLive=topicLive(TOPICS.gate),modeLive=topicLive(TOPICS.mode);
   // Cancela
   let gateText=state.gate,gateCaption=state.gate;
   if(state.gateAt===null){gateText="Indisponível";gateCaption="Estado não confirmado"}
-  else if(!live){gateText="Sem confirmação";gateCaption=`Último estado: ${state.gate} (${fmtAge(now-state.gateAt)}) — ESP32 sem comunicação`}
+  else if(!gateLive){gateText="Sem confirmação";gateCaption=`Último estado: ${state.gate} (${fmtAge(now-state.gateAt)}) — ESP32 sem comunicação`}
   setText("gateState",gateText);setText("controlGateState",gateText);setText("gateCaption",gateCaption);
-  const arm=$("gateArm");if(arm){arm.classList.remove("open","opening","closing");if(live){if(state.gateRaw==="OPEN")arm.classList.add("open");if(state.gateRaw==="OPENING")arm.classList.add("opening");if(state.gateRaw==="CLOSING")arm.classList.add("closing")}}
-  setText("gateChipText",live?state.gate:(state.gateAt===null?"Indisponível":"Sem confirmação"));
-  setDot("gateChipDot",!live?"unknown":state.gateRaw==="OPEN"?"good":state.gateRaw==="CLOSED"?"danger":(state.gateRaw==="OPENING"||state.gateRaw==="CLOSING"||state.gateRaw==="MOVING")?"warn":"unknown");
+  const arm=$("gateArm");if(arm){arm.classList.remove("open","opening","closing");if(gateLive){if(state.gateRaw==="OPEN")arm.classList.add("open");if(state.gateRaw==="OPENING")arm.classList.add("opening");if(state.gateRaw==="CLOSING")arm.classList.add("closing")}}
+  setText("gateChipText",gateLive?state.gate:(state.gateAt===null?"Indisponível":"Sem confirmação"));
+  setDot("gateChipDot",!gateLive?"unknown":state.gateRaw==="OPEN"?"good":state.gateRaw==="CLOSED"?"danger":(state.gateRaw==="OPENING"||state.gateRaw==="CLOSING"||state.gateRaw==="MOVING")?"warn":"unknown");
   setText("controlUpdated",state.gateAt?new Date(state.gateAt).toLocaleTimeString("pt-BR"):"—");
   // Sensor HC-SR04
   const fresh=sensorFresh();let sText="Sem leitura",sKind="unknown",sTime="Aguardando leitura";
@@ -81,21 +85,23 @@ function render(){
   setText("motionState",sText);setText("monitorMotion",sText);setText("motionTime",sTime);setText("monitorMotionTime",state.sensorAt?new Date(state.sensorAt).toLocaleTimeString("pt-BR"):"—");
   setText("sensorChipText",sText);setDot("sensorChipDot",sKind);
   // LEDs (só mostram ligado/desligado enquanto o ESP32 estiver ao vivo)
-  const ledTxt=(v,at)=>live&&v!==null?(v?"Ligado":"Desligado"):"Desconhecido";
-  const ledDet=(v,at)=>v===null?"Nenhum estado recebido":live?`Estado físico reportado ${fmtAge(now-at)}`:`Último: ${v?"ligado":"desligado"} (${fmtAge(now-at)}) — ESP32 sem comunicação`;
-  setText("greenState",ledTxt(state.green));setText("redState",ledTxt(state.red));setText("monitorGreen",ledTxt(state.green));setText("monitorRed",ledTxt(state.red));
-  setText("greenDetail",ledDet(state.green,state.greenAt));setText("redDetail",ledDet(state.red,state.redAt));
-  ["greenLamp","greenLamp2"].forEach(id=>$(id)?.classList.toggle("on",live&&state.green===true));["redLamp","redLamp2"].forEach(id=>$(id)?.classList.toggle("on",live&&state.red===true));
+  const ledTxt=(v,t)=>topicLive(t)&&v!==null?(v?"Ligado":"Desligado"):"Desconhecido";
+  const ledDet=(v,at,t)=>v===null?"Nenhum estado recebido":topicLive(t)?`Estado físico reportado ${fmtAge(now-at)}`:`Último: ${v?"ligado":"desligado"} (${fmtAge(now-at)}) — ESP32 sem comunicação`;
+  setText("greenState",ledTxt(state.green,TOPICS.green));setText("redState",ledTxt(state.red,TOPICS.red));setText("monitorGreen",ledTxt(state.green,TOPICS.green));setText("monitorRed",ledTxt(state.red,TOPICS.red));
+  setText("greenDetail",ledDet(state.green,state.greenAt,TOPICS.green));setText("redDetail",ledDet(state.red,state.redAt,TOPICS.red));
+  ["greenLamp","greenLamp2"].forEach(id=>$(id)?.classList.toggle("on",topicLive(TOPICS.green)&&state.green===true));["redLamp","redLamp2"].forEach(id=>$(id)?.classList.toggle("on",topicLive(TOPICS.red)&&state.red===true));
   let lText="Desconhecidos",lKind="unknown";
-  if(live&&state.green!==null&&state.red!==null){if(state.green&&!state.red){lText="Verde ligado";lKind="good"}else if(state.red&&!state.green){lText="Vermelho ligado";lKind="danger"}else if(state.green&&state.red){lText="Ambos ligados";lKind="warn"}else{lText="Ambos desligados";lKind="warn"}}
+  if(topicLive(TOPICS.green)&&topicLive(TOPICS.red)&&state.green!==null&&state.red!==null){if(state.green&&!state.red){lText="Verde ligado";lKind="good"}else if(state.red&&!state.green){lText="Vermelho ligado";lKind="danger"}else if(state.green&&state.red){lText="Ambos ligados";lKind="warn"}else{lText="Ambos desligados";lKind="warn"}}
   setText("ledChipText",lText);setDot("ledChipDot",lKind);
   // Modo (automático/manual)
-  const modeLabel=live&&state.mode?(state.mode==="AUTO"?"Automático":"Manual"):"Desconhecido";
-  setText("modeChipText",modeLabel);setDot("modeChipDot",live&&state.mode?(state.mode==="AUTO"?"good":"warn"):"unknown");
-  setText("modeBtn",live&&state.mode?`⟳ Modo ${modeLabel} — tocar para mudar`:"⟳ Modo: aguardando o ESP32");
-  setText("autoModeTag",live&&state.mode?`MODO ${modeLabel.toUpperCase()}`:"MODO DESCONHECIDO");
-  const tg=$("automationToggle");if(tg){tg.checked=live&&state.mode==="AUTO";tg.disabled=!brokerUp}
-  setText("automationStatus",live&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta a aproximação e abre. O fechamento permanece bloqueado até instalar proteção adequada.":"Manual: o botão ABRIR funciona; FECHAR permanece bloqueado por segurança nesta montagem."):"Modo desconhecido: aguardando o ESP32.");
+  const modeLabel=modeLive&&state.mode?(state.mode==="AUTO"?"Automático":"Manual"):"Desconhecido";
+  setText("modeChipText",modeLabel);setDot("modeChipDot",modeLive&&state.mode?(state.mode==="AUTO"?"good":"warn"):"unknown");
+  setText("modeBtn",modeLive&&state.mode?`⟳ Modo ${modeLabel} — tocar para mudar`:"⟳ Modo: aguardando o ESP32");
+  setText("autoModeTag",modeLive&&state.mode?`MODO ${modeLabel.toUpperCase()}`:"MODO DESCONHECIDO");
+  const tg=$("automationToggle");if(tg){tg.checked=modeLive&&state.mode==="AUTO";tg.disabled=!commandReady()||!modeLive}
+  setText("automationStatus",modeLive&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta a aproximação e abre. O fechamento permanece bloqueado até instalar proteção adequada.":"Manual: o botão ABRIR funciona; FECHAR permanece bloqueado por segurança nesta montagem."):"Modo desconhecido: aguardando o ESP32.");
+  document.querySelectorAll('[data-command="OPEN"]').forEach(b=>{b.disabled=!commandReady()});
+  if($("modeBtn"))$("modeBtn").disabled=!commandReady()||!modeLive;
   // ESP32
   const ev=espView();setText("espState",ev.text);setText("espChipText",ev.text);setText("lastSeen",ev.detail);setText("mqttEspStatus",ev.text);setDot("espChipDot",ev.kind);
   setText("deviceCount",live?"1":"0");
@@ -113,7 +119,7 @@ function renderDiag(){
   let summary;
   if(!brokerUp)summary="Broker desconectado";
   else if(state.lastLive===null)summary="Broker OK · nenhuma mensagem ao vivo do ESP32";
-  else if(isLive())summary="Broker OK · ESP32 comunicando";
+  else if(isLive())summary=state.espSession?"Broker OK · ESP32 comunicando":"ESP32 comunicando · atualize o firmware para habilitar comandos";
   else summary="Broker OK · ESP32 parou de enviar";
   setText("diagSummary",summary);
   setText("commandDiag",commandDiagText());
@@ -121,11 +127,12 @@ function renderDiag(){
 function commandDiagText(){
   if(!pending)return "Nenhum comando enviado nesta sessão.";
   const base=`Comando ${pending.command} enviado às ${new Date(pending.sentAt).toLocaleTimeString("pt-BR")}`;
-  if(pending.status==="waiting")return `${base}. Publicado no broker; aguardando o ESP32 confirmar o recebimento...`;
-  if(pending.status==="ack")return `${base}. ESP32 confirmou o recebimento em ${pending.ackMs} ms${pending.detail?` (${pending.detail})`:""}.`;
+  if(pending.status==="waiting")return `${base}. Aguardando resultado do ESP32...`;
+  if(pending.status==="ack")return `${base}. ESP32 aceitou o comando em ${pending.ackMs} ms${pending.detail?` (${pending.detail})`:""}.`;
   if(pending.status==="rejected")return `${base}. ESP32 recebeu e RECUSOU: ${pending.detail||"sem motivo informado"}.`;
+  if(pending.status==="interrupted")return `${base}. Conexão interrompida; confirme o estado antes de tentar novamente.`;
   if(pending.status==="failed")return `${base}. Falha ao publicar no broker: ${pending.detail}.`;
-  return `${base}. SEM confirmação do ESP32 em ${TIMING.commandAckMs/1000}s: o comando só chegou ao broker. Verifique se o ESP32 está online e inscrito em ${TOPICS.command}.`;
+  return `${base}. SEM confirmação do ESP32 em ${TIMING.commandAckMs/1000}s: Não foi possível confirmar a execução. Verifique se o ESP32 está online e inscrito em ${TOPICS.command}.`;
 }
 
 /* ---------- Monitor de mensagens ---------- */
@@ -137,9 +144,9 @@ function recordMessage(direction,topic,payload,retained=false){
 }
 
 /* ---------- Comandos pendentes (confirmação do ESP32) ---------- */
-function startPending(command){
+function startPending(command,id,session){
   if(pending)clearTimeout(pending.timer);
-  pending={command,sentAt:Date.now(),status:"waiting",detail:"",ackMs:null,timer:setTimeout(()=>{
+  pending={command,id,session,sentAt:Date.now(),status:"waiting",detail:"",ackMs:null,timer:setTimeout(()=>{
     if(pending&&pending.status==="waiting"){pending.status="noack";addEvent("Comando sem confirmação","ESP32",`${pending.command}: o ESP32 não respondeu em ${TIMING.commandAckMs/1000}s`,"danger");setText("commandFeedback",commandDiagText());toast("O ESP32 não confirmou o comando.");render()}
   },TIMING.commandAckMs)};
 }
@@ -152,9 +159,11 @@ function resolvePending(status,detail){
 /* ---------- Tratamento das mensagens recebidas ---------- */
 function handleMessage(topic,raw,packet){
   const retained=!!(packet&&packet.retain),now=Date.now();
+  if(!SUBSCRIPTIONS.includes(topic))return;
   const data=parsePayload(raw);
   const prev=topicStats[topic]||{count:0,liveAt:null};
   topicStats[topic]={at:now,retained,count:prev.count+1,liveAt:retained?prev.liveAt:now,payload:raw};
+  if(retained&&prev.liveAt!==null){recordMessage("RECEBIDO",topic,raw,true);return;}
   let bad=null;
 
   if(topic===TOPICS.gate){
@@ -162,7 +171,7 @@ function handleMessage(topic,raw,packet){
     if(g.code==="UNKNOWN"&&String(raw).trim()!==""&&!/unknown/i.test(String(raw)))bad="estado da cancela não reconhecido";
     const changed=g.code!==state.gateRaw;state.gate=g.label;state.gateRaw=g.code;state.gateAt=now;
     if(changed)addEvent("Estado da cancela","Cancela",`Estado reportado: ${g.label}`,g.code==="ERROR"?"danger":"info");
-    if(!retained&&["OPENING","CLOSING","OPEN","CLOSED"].includes(g.code))resolvePending("ack","mudança de estado recebida");
+
   }
   else if(topic===TOPICS.motion){
     const r=parseDistance(data);
@@ -177,9 +186,23 @@ function handleMessage(topic,raw,packet){
   }
   else if(topic===TOPICS.esp){
     const s=parseEspStatus(data);
-    if(s.info?.ip) localStorage.setItem("ifpa-esp32-ip", s.info.ip);
+    if(s.info?.ip) try{localStorage.setItem("ifpa-esp32-ip", s.info.ip)}catch{}
     if(s.online===null)bad="status do ESP32 não reconhecido";
-    else{const old=state.esp;state.esp=s.online;if(s.online){state.espInfo=s.info;if(!retained)state.lastLive=now}
+    else{const old=state.esp;state.esp=s.online;
+      if(s.online){
+        state.espInfo=s.info;
+        if(!retained){
+          if(state.espSession!==s.info.session){
+            if(pending?.status==="waiting")resolvePending("interrupted","sessão do ESP32 mudou");
+            for(const t of SUBSCRIPTIONS)if(t!==TOPICS.esp&&topicStats[t])topicStats[t].liveAt=null;
+            state.sensorLiveAt=null;
+          }
+          state.espSession=s.info.session;state.lastLive=now;
+        }
+      }else{
+        state.lastLive=null;state.espSession=null;state.sensorLiveAt=null;
+        if(pending?.status==="waiting")resolvePending("interrupted","ESP32 offline");
+      }
       if(old!==s.online)addEvent("Status do ESP32","ESP32",s.online?"Online":"Offline",s.online?"good":"danger")}
   }
   else if(topic===TOPICS.safety){
@@ -190,18 +213,15 @@ function handleMessage(topic,raw,packet){
     const m=parseMode(data);
     if(m===null)bad="modo não reconhecido (esperado AUTO ou MANUAL)";
     else{const old=state.mode;state.mode=m;state.modeAt=now;if(old!==m)addEvent("Modo de operação","ESP32",m==="AUTO"?"Automático":"Manual","info");
-      if(!retained&&pending&&pending.status==="waiting"&&pending.command===m)resolvePending("ack","modo confirmado pelo ESP32")}
+}
   }
   else if(topic===TOPICS.events){
     const e=parseEvent(data),n=e.name.toLowerCase();
     addEvent("Evento do dispositivo","ESP32",e.text,/fault|falha|reject|abort|error/.test(n)?"danger":/connected|ready|auto_/.test(n)?"good":"info");
-    if(!retained&&pending&&pending.status==="waiting"){
-      if(n==="command_received"&&(!e.command||e.command===pending.command))resolvePending("ack","comando recebido pelo firmware");
-      else if(/reject/.test(n))resolvePending("rejected",e.text);
-    }
+    const result=matchResult(pending,e,retained);if(result)resolvePending(result,e.text);
   }
-  // Qualquer mensagem NÃO retida (exceto o aviso de offline) prova que o ESP32 está falando agora.
-  if(!retained&&topic!==TOPICS.esp)state.lastLive=now;
+  // Somente heartbeat válido ao vivo confirma a sessão atual. Payload inválido não renova validade.
+  if(bad)topicStats[topic].liveAt=prev.liveAt;
   if(bad){recordMessage("ERRO",topic,`${bad}: ${raw}`,false);addEvent("Payload inválido","Dashboard",`${topic}: ${bad}`,"warn")}
   recordMessage("RECEBIDO",topic,raw,retained);
   render();
@@ -218,53 +238,67 @@ function setConnection(connected,label){
   setText("modeTag",connected?"BROKER CONECTADO":"AGUARDANDO MQTT");setText("mqttConnectedAt",connected?stamp():"—");
   render();
 }
-function loadMqttLib(){
-  if(window.mqtt)return Promise.resolve(true);
-  return new Promise(resolve=>{const s=document.createElement("script");s.src=MQTT_FALLBACK;s.onload=()=>resolve(!!window.mqtt);s.onerror=()=>resolve(false);document.head.appendChild(s)});
+function resetSession() {
+  if(pending?.status==="waiting")resolvePending("interrupted","conexão interrompida");
+  Object.assign(state,defaultState());
+  for(const t of Object.keys(topicStats))delete topicStats[t];
 }
-async function connectMQTT(config){
-  if(!(await loadMqttLib())){toast("Biblioteca MQTT.js não carregou. Verifique a internet.");recordMessage("ERRO","biblioteca","MQTT.js não pôde ser carregada (unpkg e jsdelivr)");return}
-  if(client){client.end(true);client=null}
-  const path=config.path.startsWith("/")?config.path:"/"+config.path;
-  const url=`${config.protocol}://${config.host}:${config.port}${path}`;setConnection(false,"Conectando...");
+function connectMQTT(config){
+  const attempt=++connectionAttempt;
+  const old=client;client=null;
+  if(old)try{old.end(true)}catch{}
+  resetSession();
+  let url;
+  try{url=brokerURL(config,location.protocol==="https:")}catch(e){setConnection(false,"Erro de configuração");toast(e.message);return}
+  if(!window.mqtt?.connect){setConnection(false,"Biblioteca MQTT indisponível");toast("Recarregue o site para carregar o MQTT.js local.");return}
+  setConnection(false,"Conectando...");
   try{
-    client=window.mqtt.connect(url,{clientId:config.clientId||`ifpa-web-${Math.random().toString(16).slice(2,8)}`,username:config.username||undefined,password:config.password||undefined,keepalive:Number(config.keepalive)||60,clean:true,reconnectPeriod:5000,connectTimeout:10000});
-    client.on("connect",()=>{
-      setConnection(true,"Conectado");toast("Conexão com o broker estabelecida.");
-      const qos=Number(config.qos)||0;
-      SUBSCRIPTIONS.forEach(t=>client.subscribe(t,{qos},(err,granted)=>{
-        if(err){recordMessage("ERRO",t,`Falha ao assinar: ${err.message}`);return}
-        if(granted&&granted.some(g=>g.qos===128))recordMessage("ERRO",t,"Assinatura NEGADA pelo broker (verifique as regras de autorização/ACL do usuário)");
-      }));
-      addEvent("Broker conectado","MQTT",url,"good");
+    const actualId=clientId(config.clientId);
+    const c=window.mqtt.connect(url,{clientId:actualId,username:config.username||undefined,password:config.password||undefined,keepalive:Number(config.keepalive),protocolVersion:4,clean:true,reconnectPeriod:5000,connectTimeout:10000,resubscribe:false,queueQoSZero:false});
+    client=c;
+    const active=()=>client===c&&connectionAttempt===attempt;
+    let errorLabel="";
+    c.on("connect",()=>{
+      if(!active())return;
+      resetSession();errorLabel="";setConnection(false,"Assinando tópicos...");
+      c.subscribe(SUBSCRIPTIONS,{qos:Number(config.qos)||0},(err,granted)=>{
+        if(!active())return;
+        const denied=(granted||[]).filter(g=>g.qos>2);
+        if(err||denied.length||!granted||granted.length!==SUBSCRIPTIONS.length){
+          errorLabel="Assinatura MQTT negada";setConnection(false,errorLabel);
+          recordMessage("ERRO","broker",err?.message||("Confira ACL para: "+denied.map(g=>g.topic).join(", ")));return;
+        }
+        setConnection(true,"Conectado");
+        toast("Broker conectado. Aguardando heartbeat do ESP32.");
+        addEvent("Broker conectado","MQTT",url+" · "+actualId,"good");
+      });
     });
-    client.on("reconnect",()=>setConnection(false,"Reconectando..."));
-    client.on("close",()=>setConnection(false,"Desconectado"));
-    client.on("offline",()=>setConnection(false,"Offline"));
-    client.on("error",err=>{setConnection(false,"Erro de conexão");recordMessage("ERRO","broker",err.message);toast("Falha MQTT: "+err.message)});
-    client.on("message",(topic,payload,packet)=>handleMessage(topic,payload.toString(),packet));
-  }catch(e){setConnection(false,"Erro de configuração");toast(e.message)}
+    c.on("reconnect",()=>{if(active()){resetSession();errorLabel="";setConnection(false,"Reconectando...")}});
+    c.on("close",()=>{if(active()){resetSession();setConnection(false,errorLabel||"Desconectado")}});
+    c.on("offline",()=>{if(active()){resetSession();setConnection(false,errorLabel||"Offline")}});
+    c.on("error",err=>{if(!active())return;errorLabel="Erro MQTT";setConnection(false,errorLabel);recordMessage("ERRO","broker",err.message);toast("Falha MQTT: "+err.message)});
+    c.on("message",(topic,payload,packet)=>{if(active()&&c.connected)handleMessage(topic,payload.toString(),packet)});
+  }catch(e){setConnection(false,"Erro de configuração");recordMessage("ERRO","broker",e.message);toast(e.message)}
 }
 function publishCommand(command){
-  if(!client||!client.connected){toast("Conecte ao broker MQTT antes de enviar comandos.");return}
   if(command==="CLOSE"&&!closeAllowed()){toast("Fechamento bloqueado: esta montagem não possui sensor de proteção da zona de movimento.");addEvent("Fechamento bloqueado","Dashboard","Estado de segurança não confirmado ao vivo","danger");return}
-  if(!isLive())toast("Aviso: o ESP32 não está confirmado online. O comando será publicado, mas pode não ter efeito.");
-  const payload=JSON.stringify({command,source:"dashboard-ifpa",timestamp:new Date().toISOString()});
-  startPending(command);
-  client.publish(TOPICS.command,payload,{qos:1,retain:false},err=>{
+  if(!client||!client.connected||!commandReady()){toast("Aguarde a comunicação ao vivo do ESP32 e a conclusão do comando anterior.");return}
+  const c=client, body=makeCommand(command,state.espSession,state.espInfo.uptime_s+Math.floor((Date.now()-state.lastLive)/1000)),payload=JSON.stringify(body);
+  startPending(command,body.request_id,body.session);render();
+  c.publish(TOPICS.command,payload,{qos:1,retain:false},err=>{
+    if(c!==client||pending?.id!==body.request_id)return;
     const label={OPEN:"ABRIR",CLOSE:"FECHAR",AUTO:"modo AUTOMÁTICO",MANUAL:"modo MANUAL"}[command]||command;
-    if(err){resolvePending("failed",err.message);setText("commandFeedback",commandDiagText())}
-    else setText("commandFeedback",`Comando ${label} publicado no broker. Aguardando confirmação do ESP32...`);
+    if(err)resolvePending("failed",err.message);
+    setText("commandFeedback",commandDiagText());
     recordMessage(err?"ERRO":"ENVIADO",TOPICS.command,err?`${err.message} — ${payload}`:payload);
     addEvent(err?"Falha no comando":"Comando enviado","Dashboard",err?`Falha ao publicar: ${err.message}`:`${label} publicado em ${TOPICS.command}`,err?"danger":"info");
     render();
   });
-  render();
 }
 
 /* ---------- Formulário, navegação e demais controles (comportamento original preservado) ---------- */
-function readConfig(){return {host:$("host").value.trim(),port:$("port").value.trim(),protocol:$("protocol").value,path:$("path").value.trim()||"/mqtt",clientId:$("clientId").value.trim(),username:$("username").value,password:$("password").value,keepalive:$("keepalive").value,qos:$("qos").value}}
-function validConfig(c){if(!c.host||!c.port){toast("Informe o host e a porta WebSocket do broker.");return false}if(location.protocol==="https:"&&c.protocol==="ws"){toast("Esta página usa HTTPS. Selecione WSS para evitar conteúdo misto.");return false}return true}
+function readConfig(){return {host:$("host").value.trim(),port:String($("port").value).trim(),protocol:$("protocol").value,path:$("path").value.trim()||"/mqtt",clientId:$("clientId").value.trim(),username:$("username").value,password:$("password").value,keepalive:$("keepalive").value,qos:$("qos").value}}
+function validConfig(c){try{brokerURL(c,location.protocol==="https:");return true}catch(e){toast(e.message);return false}}
 function closeSidebar(){
   $("sidebar").classList.remove("open");$("sidebarBackdrop").classList.remove("visible");
   $("menuBtn").setAttribute("aria-expanded","false");$("menuBtn").setAttribute("aria-label","Abrir menu de navegação");
@@ -300,21 +334,33 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape")closeSidebar()});
 document.querySelectorAll("[data-command]").forEach(b=>b.addEventListener("click",()=>publishCommand(b.dataset.command)));
 $("mqttForm").addEventListener("submit",e=>{e.preventDefault();const c=readConfig();if(validConfig(c))connectMQTT(c)});
 $("testConnection").addEventListener("click",()=>{const c=readConfig();if(validConfig(c)){connectMQTT(c);toast("Teste iniciado. Confira o estado e o diagnóstico de comunicação.")}});
-$("disconnectBtn").addEventListener("click",()=>{if(client){client.end(true);client=null}setConnection(false,"Desconectado");addEvent("Broker desconectado","MQTT","Desconexão solicitada","warn")});
+$("disconnectBtn").addEventListener("click",()=>{++connectionAttempt;const old=client;client=null;if(old)old.end(true);resetSession();setConnection(false,"Desconectado");addEvent("Broker desconectado","MQTT","Desconexão solicitada","warn")});
 $("saveConfig").addEventListener("click",()=>{const c=readConfig();delete c.password;localStorage.setItem("ifpa-mqtt-config",JSON.stringify(c));toast("Parâmetros sem senha salvos neste navegador.")});
 $("clearMessages").addEventListener("click",()=>{messages.length=0;recordMessage("SISTEMA","visualização","Lista limpa")});
 $("clearHistory").addEventListener("click",()=>{if(confirm("Limpar o histórico desta sessão?")){events.length=0;renderEvents()}});
 $("historySearch").addEventListener("input",e=>{const q=e.target.value.toLowerCase();const filtered=events.filter(x=>JSON.stringify(x).toLowerCase().includes(q));$("historyRows").innerHTML=filtered.length?filtered.map(eventRow).join(""):'<tr><td colspan="4" class="empty">Nenhum resultado.</td></tr>'});
 $("automationToggle").addEventListener("change",e=>{publishCommand(e.target.checked?"AUTO":"MANUAL");render()});
-$("modeBtn").addEventListener("click",()=>{if(!isLive()||!state.mode){toast("Aguardando o ESP32 informar o modo atual.");return}publishCommand(state.mode==="AUTO"?"MANUAL":"AUTO")});
+$("modeBtn").addEventListener("click",()=>{if(!commandReady()||!topicLive(TOPICS.mode)||!state.mode){toast("Aguardando o ESP32 informar o modo atual.");return}publishCommand(state.mode==="AUTO"?"MANUAL":"AUTO")});
 $("resetUi").addEventListener("click",()=>{if(confirm("Restaurar os parâmetros visuais?")){localStorage.removeItem("ifpa-mqtt-config");location.reload()}});
 $("topicList").innerHTML=SUBSCRIPTIONS.map(t=>`<div class="topic">${esc(t)}</div>`).join("");
 
 // Valores padrão do broker (sem credenciais) e, por cima, o que o usuário salvou neste navegador.
 Object.entries(BROKER_DEFAULTS).forEach(([k,v])=>{if($(k))$(k).value=v});
-try{const saved=JSON.parse(localStorage.getItem("ifpa-mqtt-config")||"{}");["host","port","protocol","path","clientId","username","keepalive","qos"].forEach(k=>{if(saved[k]!==undefined&&saved[k]!=="")$(k).value=saved[k]})}catch{}
-
+try {
+  const saved=JSON.parse(localStorage.getItem("ifpa-mqtt-config")||"{}");
+  // Migra o endereço antigo do EMQX, pois esta equipe usa HiveMQ público.
+  if(saved.host==="e5a11b91.aka.us-east-1.emqxsl.com"){
+    Object.assign(saved,BROKER_DEFAULTS,{username:""});
+  }
+  if(saved.host==="broker.hivemq.com"&&(saved.protocol!=="ws"||location.protocol==="https:")){
+    Object.assign(saved,{port:8884,protocol:"wss",path:"/mqtt",username:""});
+  }
+  ["host","port","protocol","path","clientId","username","keepalive","qos"].forEach(k=>{if(saved[k]!==undefined&&saved[k]!=="")$(k).value=saved[k]});
+}catch{}
 setInterval(()=>$("clock").textContent=stamp(),1000);$("clock").textContent=stamp();
 // Relógio de validade: reavalia a cada segundo o que ainda está "ao vivo" e o que ficou desatualizado.
 setInterval(render,TIMING.watchdogMs);
 render();renderEvents();
+// HiveMQ público não exige credenciais; conexão automática com o perfil padrão.
+const initialConfig=readConfig();
+if(initialConfig.host==="broker.hivemq.com"&&!initialConfig.username&&!initialConfig.password&&validConfig(initialConfig))connectMQTT(initialConfig);

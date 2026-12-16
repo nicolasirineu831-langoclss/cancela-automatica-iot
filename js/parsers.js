@@ -16,7 +16,7 @@ const pick = (data, keys) => {
 // Retorna true / false / null (null = valor ausente ou não reconhecido; nunca "inventa" false).
 export function toBool(v) {
   if (typeof v === "boolean") return v;
-  if (typeof v === "number") return v !== 0;
+  if (typeof v === "number") return v === 1 ? true : v === 0 ? false : null;
   if (typeof v !== "string") return null;
   const s = v.trim().toLowerCase();
   if (["1", "true", "on", "ligado", "ligada", "ativo", "yes", "sim", "online", "connected", "conectado"].includes(s)) return true;
@@ -68,7 +68,7 @@ export function parseLed(data) {
 // ESP32: {"online":true,...} | "online" | true | "1"
 export function parseEspStatus(data) {
   const online = toBool(pick(data, ["online", "status", "state"]));
-  const info = isObj(data) ? { ip: data.ip ?? null, rssi: data.rssi ?? null, uptime_s: data.uptime_s ?? null, fw: data.fw ?? null } : {};
+  const info = isObj(data) ? { ip: data.ip ?? null, rssi: data.rssi ?? null, uptime_s: data.uptime_s ?? null, fw: data.fw ?? null, session: typeof data.session === "string" && /^[A-Fa-f0-9-]{9,40}$/.test(data.session) ? data.session : null } : {};
   return { online, info };
 }
 
@@ -99,7 +99,7 @@ export function parseEvent(data) {
   if (isObj(data)) {
     const name = String(data.event ?? JSON.stringify(data));
     const extra = [data.command && `comando ${data.command}`, data.reason && `motivo: ${data.reason}`, data.detail].filter(Boolean).join(" · ");
-    return { name, command: data.command ? String(data.command).toUpperCase() : null, text: extra ? `${name} (${extra})` : name };
+    return { name, command: data.command ? String(data.command).toUpperCase() : null, requestId: typeof data.request_id === "string" ? data.request_id : null, session: typeof data.session === "string" ? data.session : null, text: extra ? `${name} (${extra})` : name };
   }
   const name = String(data ?? "");
   return { name, command: null, text: name };
