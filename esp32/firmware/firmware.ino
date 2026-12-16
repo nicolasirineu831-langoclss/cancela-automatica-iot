@@ -30,8 +30,8 @@
   - ArduinoJson 7.x
   Placa: "ESP32 Dev Module" (pacote esp32 da Espressif, 2.x ou 3.x).
 
-  ARQUIVOS NA MESMA PASTA: firmware.ino, ca_cert.h (já incluso) e secrets.h (você cria a partir de
-  secrets.example.h; NUNCA envie secrets.h ao GitHub).
+  SKETCH ÚNICO: configurações, validação de comandos e CA opcional já estão incorporadas.
+  Preencha Wi-Fi e a senha do painel local. Não publique o sketch preenchido no GitHub.
 */
 
 #include <WiFi.h>
@@ -44,25 +44,108 @@
 #include <Update.h>
 #include <ArduinoJson.h>
 #include <esp_random.h>
-#include "command_protocol.h"
+// =====================================================================================
+// CONFIGURAÇÕES DA EQUIPE — edite Wi-Fi e painel local neste bloco.
+// =====================================================================================
+// Preencha somente no computador da equipe. Não publique este sketch com senhas reais.
+#define WIFI_SSID "SUA_REDE_WIFI_2_4_GHZ"
+#define WIFI_PASSWORD "SUA_SENHA_WIFI"
 
-#if __has_include("secrets.h")
-#include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASSWORD
-#else
-#error "Falta o arquivo secrets.h. Copie secrets.example.h para secrets.h e preencha os dados."
-#endif
-#ifndef MQTT_USE_TLS
+// HiveMQ público: apenas bancada didática, sem mecanismo real.
 #define MQTT_USE_TLS 0
-#endif
-#if MQTT_USE_TLS
-#include "ca_cert.h" // CA do deployment privado
-#endif
+#define MQTT_BROKER_HOST "broker.hivemq.com"
+#define MQTT_BROKER_PORT 1883
+#define MQTT_USER ""
+#define MQTT_PASSWORD ""
 
-#ifndef WEB_USER
-#error "Defina WEB_USER em secrets.h (veja secrets.example.h)."
-#endif
-#ifndef WEB_PASSWORD
-#error "Defina WEB_PASSWORD em secrets.h com uma senha forte."
+// Acesso LOCAL ao painel e OTA (escolha senha forte e exclusiva).
+#define WEB_USER "admin"
+#define WEB_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"
+
+// =====================================================================================
+// VALIDAÇÃO DE COMANDOS — incorporada ao sketch.
+// =====================================================================================
+#include <stdint.h>
+#include <string.h>
+
+inline bool validRequestId(const char* id) {
+  if (!id) return false;
+  const size_t n = strlen(id);
+  if (n < 8 || n > 40) return false;
+  for (size_t i=0;i<n;i++) {
+    const char c=id[i];
+    if (!((c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='-'||c=='_')) return false;
+  }
+  return true;
+}
+inline bool validCommand(const char* c) {
+  return c && (!strcmp(c,"OPEN")||!strcmp(c,"CLOSE")||!strcmp(c,"AUTO")||!strcmp(c,"MANUAL"));
+}
+inline bool recentCommand(int64_t issued, int64_t now) {
+  // Tempo de atividade da placa: independe do NTP e do relógio do navegador.
+  return now>=0 && issued>=0 && issued>=now-30 && issued<=now+10;
+}
+inline bool sameSession(const char* received,const char* expected) {
+  return received && expected && *received && !strcmp(received,expected);
+}
+
+// CA opcional para broker privado TLS. HiveMQ público de bancada não usa este bloco.
+#if MQTT_USE_TLS
+// Certificados raiz usados para VALIDAR o servidor EMQX Cloud (porta 8883).
+// São certificados públicos (podem ficar no GitHub). Conteúdo conferido com o openssl:
+//   DigiCert Global Root G2  SHA-256 = CB:3C:CB:B7:60:31:E5:E0:13:8F:8D:D3:9A:23:F9:DE:47:FF:C3:5E:43:C1:14:4C:EA:27:D4:6A:5A:B1:CB:5F
+//   DigiCert Global Root CA  SHA-256 = 43:48:A0:E9:44:4C:78:CB:26:5E:05:8D:5E:89:44:B4:D8:4F:96:62:BD:26:DB:25:7F:89:34:A4:43:C7:01:61
+// A documentação da EMQX cita as duas raízes (G2 para o broker público e Global Root CA para Serverless),
+// por isso as duas são confiadas. Se preferir, troque pelo "CA certificate" baixado na página
+// Overview do seu deployment no console da EMQX (arquivo emqxsl-ca.crt) colando o conteúdo abaixo.
+
+static const char EMQX_CA_CERT[] = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI
+2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx
+1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ
+q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz
+tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ
+vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP
+BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV
+5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY
+1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4
+NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG
+Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91
+8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe
+pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl
+MrY=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDrzCCApegAwIBAgIQCDvgVpBCRrGhdWrJWZHHSjANBgkqhkiG9w0BAQUFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBD
+QTAeFw0wNjExMTAwMDAwMDBaFw0zMTExMTAwMDAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IENBMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4jvhEXLeqKTTo1eqUKKPC3eQyaKl7hLOllsB
+CSDMAZOnTjC3U/dDxGkAV53ijSLdhwZAAIEJzs4bg7/fzTtxRuLWZscFs3YnFo97
+nh6Vfe63SKMI2tavegw5BmV/Sl0fvBf4q77uKNd0f3p4mVmFaG5cIzJLv07A6Fpt
+43C/dxC//AH2hdmoRBBYMql1GNXRor5H4idq9Joz+EkIYIvUX7Q6hL+hqkpMfT7P
+T19sdl6gSzeRntwi5m3OFBqOasv+zbMUZBfHWymeMr/y7vrTC0LUq7dBMtoM1O/4
+gdW7jVg/tRvoSSiicNoxBN33shbyTApOB6jtSj1etX+jkMOvJwIDAQABo2MwYTAO
+BgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUA95QNVbR
+TLtm8KPiGxvDl7I90VUwHwYDVR0jBBgwFoAUA95QNVbRTLtm8KPiGxvDl7I90VUw
+DQYJKoZIhvcNAQEFBQADggEBAMucN6pIExIK+t1EnE9SsPTfrgT1eXkIoyQY/Esr
+hMAtudXH/vTBH1jLuG2cenTnmCmrEbXjcKChzUyImZOMkXDiqw8cvpOp/2PV5Adg
+06O/nVsJ8dWO41P0jmP6P6fbtGbfYmbW0W5BjfIttep3Sp+dWOIrWcBAI+0tKIJF
+PnlUkiaY4IBIqDfv8NZ5YBberOgOzW6sRBc4L0na4UU+Krk2U886UAb3LujEV0ls
+YSEY1QSteDwsOoBrp+uvFRTp2InBuThs4pFsiv9kuXclVzDAGySj4dzp30d8tbQk
+CAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
+-----END CERTIFICATE-----
+)EOF";
+
 #endif
 
 #define FW_VERSION "2.3.0"
@@ -118,7 +201,6 @@ static const uint32_t MQTT_BACKOFF_MIN   = 5000;    // espera entre tentativas M
 static const uint32_t MQTT_BACKOFF_MAX   = 60000;
 static const uint16_t MQTT_KEEPALIVE_S   = 30;
 
-// 0 = validação TLS normal (use sempre). 1 = SOMENTE para diagnóstico: aceita qualquer certificado.
 
 // =====================================================================================
 //  TÓPICOS (iguais aos de js/config.js do dashboard)
