@@ -44,6 +44,8 @@
 #include <Update.h>
 #include <ArduinoJson.h>
 #include <esp_random.h>
+#include <stdint.h>
+#include <string.h>
 // =====================================================================================
 // CONFIGURAÇÕES DA EQUIPE — edite Wi-Fi e painel local neste bloco.
 // =====================================================================================
@@ -63,10 +65,58 @@
 #define WEB_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"
 
 // =====================================================================================
+// TIPOS E PROTÓTIPOS — antes de qualquer função (compatibilidade Arduino IDE).
+// Evita a geração automática de protótipos antes da definição de GateState.
+// =====================================================================================
+struct OutMsg { char topic[100]; char payload[384]; bool retain; };
+struct InMsg  { char payload[320]; uint32_t seq; };
+enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
+enum Mode : uint8_t { MODE_MANUAL = 0, MODE_AUTO = 1 };
+struct CommandRecord {
+  char id[41];
+  char command[8];
+  bool accepted;
+  const char* reason;
+};
+
+inline bool validRequestId(const char* id);
+inline bool validCommand(const char* c);
+inline bool recentCommand(int64_t issued, int64_t now);
+inline bool sameSession(const char* received,const char* expected);
+static void formatSession(char* buf, size_t n, uint32_t seq);
+static const char* gateName(GateState s);
+static const char* gateNamePt(GateState s);
+static int safetyCode();
+static bool mqttPublish(const char* topic, const char* payload, bool retain);
+static void publishEvent(const char* name, const char* command = nullptr, const char* reason = nullptr);
+static void publishGate();
+static void publishMode();
+static void publishLeds();
+static void publishSafety();
+static void publishSensor(uint32_t now);
+static bool publishHeartbeat(uint32_t now);
+static const char* mqttStateText(int rc);
+static void onMqttMessage(char* topic, uint8_t* payload, unsigned int length);
+static bool timeIsValid();
+static void netTask(void*);
+static float readDistanceOnce();
+static void sensorStep(uint32_t now);
+static void updateLeds();
+static void setGate(GateState s);
+static void startOpening();
+static void gateStep(uint32_t now);
+static void autoStep(uint32_t now);
+static void sendResult(const CommandRecord& r, const char* session);
+static void handleCommand(const char* payload,uint32_t seq);
+static bool webAuth();
+static void loadWebConfig();
+static void setupWebPanel();
+void setup();
+void loop();
+
+// =====================================================================================
 // VALIDAÇÃO DE COMANDOS — incorporada ao sketch.
 // =====================================================================================
-#include <stdint.h>
-#include <string.h>
 
 inline bool validRequestId(const char* id) {
   if (!id) return false;
@@ -148,7 +198,7 @@ CAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
 
 #endif
 
-#define FW_VERSION "2.3.0"
+#define FW_VERSION "2.3.1"
 
 // =====================================================================================
 //  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
@@ -219,8 +269,6 @@ static const char* T_MODE    = TOPIC_BASE "/modo";
 // =====================================================================================
 //  Fila entre a tarefa de rede e o loop principal
 // =====================================================================================
-struct OutMsg { char topic[100]; char payload[384]; bool retain; };
-struct InMsg  { char payload[320]; uint32_t seq; };
 
 static QueueHandle_t g_qOut = nullptr;   // loop -> rede (publicações)
 static QueueHandle_t g_qIn  = nullptr;   // rede -> loop (comandos recebidos)
@@ -239,9 +287,7 @@ static void formatSession(char* buf, size_t n, uint32_t seq) {
 // =====================================================================================
 //  Estado da cancela / sensor
 // =====================================================================================
-enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
 
-enum Mode : uint8_t { MODE_MANUAL = 0, MODE_AUTO = 1 };
 static Preferences g_prefs;
 static WebServer g_web(80);
 static Mode     g_mode = MODE_AUTO;
@@ -295,7 +341,7 @@ static bool mqttPublish(const char* topic, const char* payload, bool retain) {
   return true;
 }
 
-static void publishEvent(const char* name, const char* command = nullptr, const char* reason = nullptr) {
+static void publishEvent(const char* name, const char* command, const char* reason) {
   char b[180];
   int n = snprintf(b, sizeof(b), "{\"event\":\"%s\"", name);
   if (command && n < (int)sizeof(b)) n += snprintf(b + n, sizeof(b) - n, ",\"command\":\"%s\"", command);
@@ -639,17 +685,10 @@ static void autoStep(uint32_t now) {
 //  Comandos MQTT
 // =====================================================================================
 // Comando JSON com identificador, sessão MQTT e prazo de validade.
-struct CommandRecord {
-  char id[41];
-  char command[8];
-  bool accepted;
-  const char* reason;
-};
 static CommandRecord resultCache[8]={};
 static uint8_t resultIndex=0;
 static uint32_t resultSeq=0;
 
-static void sendResult(const CommandRecord& r,const char* session);
 static void sendResult(const CommandRecord& r, const char* session) {
   JsonDocument doc;
   doc["event"]=r.accepted?"command_accepted":"command_rejected";
