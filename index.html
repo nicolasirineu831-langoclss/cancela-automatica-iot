@@ -1,3 +1,161 @@
 <!doctype html>
-<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#111111"><title>Cancela Automática IoT | IFPA</title><link rel="manifest" href="manifest.json"><link rel="stylesheet" href="css/style.css"></head>
-<body><main><h1>Cancela Automática IoT</h1><p>IFPA — Campus Bragança</p><p>Estrutura inicial do dashboard. Integração MQTT e painel OTA ainda precisam ser implementados e testados.</p><p id="status">Painel base carregado.</p></main><script src="js/app.js"></script></body></html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#E5231B">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/icons/icon-32.png">
+  <link rel="apple-touch-icon" href="assets/icons/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Dashboard IoT acadêmico para monitoramento de uma cancela automática.">
+  <title>Projeto IoT | Cancela Automática — IFPA</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/responsive.css">
+  <script src="https://unpkg.com/mqtt@5.14.1/dist/mqtt.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <img class="brand-logo" src="assets/images/logo-ifpa.jpg" alt="Identidade visual do Instituto Federal do Pará — Campus Bragança">
+        <div><strong>PROJETO IoT</strong><small>INFORMÁTICA 2025</small></div>
+      </div>
+      <div class="campus">INSTITUTO FEDERAL DO PARÁ <span>Campus Bragança</span></div>
+      <nav class="nav" aria-label="Navegação principal">
+        <button class="nav-link active" data-page="dashboard">▦ <span>Dashboard</span></button>
+        <button class="nav-link" data-page="controle">⌁ <span>Controle manual</span></button>
+        <button class="nav-link" data-page="monitoramento">◉ <span>Monitoramento</span></button>
+        <button class="nav-link" data-page="automacao">⟳ <span>Automação</span></button>
+        <button class="nav-link" data-page="mqtt">⌘ <span>Conexão MQTT</span></button>
+        <button class="nav-link" data-page="historico">▤ <span>Histórico</span></button>
+        <button class="nav-link" data-page="config">⚙ <span>Configurações</span></button>
+        <button class="nav-link" data-page="sobre">ⓘ <span>Sobre o projeto</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="connection-mini"><i id="sideDot"></i><span id="sideConnection">Desconectado</span></div>
+        <small>Professor: Marcus Vinicius Brito</small>
+        <small>Equipe: Nicolas, Dilvana, Emiliane e Jonilson</small>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="menu-btn" id="menuBtn" type="button" aria-label="Abrir menu de navegação" aria-controls="sidebar" aria-expanded="false">☰</button>
+        <div><div class="eyebrow">IFPA · CAMPUS BRAGANÇA</div><h1 id="pageTitle">Dashboard geral</h1></div>
+        <div class="top-meta"><span class="status-pill"><i id="topDot"></i><b id="topConnection">Desconectado</b></span><span id="clock">--:--:--</span><button class="secondary esp-open-btn" id="openEspPanel" type="button">↗ Abrir painel do ESP32</button></div>
+      </header>
+
+      <section class="page active" id="page-dashboard">
+        <div class="welcome-row"><div><p class="eyebrow red">SISTEMA DE MONITORAMENTO IoT</p><h2>Central de controle <em>da cancela</em></h2><p class="muted">Estado e telemetria recebidos do ESP32. Broker conectado não significa ESP32 conectado: cada indicador mostra apenas o que foi realmente recebido.</p></div><span class="mode-tag" id="modeTag">AGUARDANDO MQTT</span></div>
+        <div class="status-strip" aria-label="Indicadores compactos">
+          <span class="status-chip"><i id="mqttChipDot"></i> MQTT <b id="mqttChipText">Desconectado</b></span>
+          <span class="status-chip"><i id="espChipDot"></i> ESP32 <b id="espChipText">Desconhecido</b></span>
+          <span class="status-chip"><i id="sensorChipDot"></i> SENSOR <b id="sensorChipText">Sem leitura</b></span>
+          <span class="status-chip"><i id="gateChipDot"></i> CANCELA <b id="gateChipText">Indisponível</b></span>
+          <span class="status-chip"><i id="modeChipDot"></i> MODO <b id="modeChipText">Desconhecido</b></span>
+          <span class="status-chip"><i id="ledChipDot"></i> LEDs <b id="ledChipText">Desconhecidos</b></span>
+          <span class="status-chip"><i id="safetyChipDot"></i> SEGURANÇA <b id="safetyChipText">Desconhecida</b></span>
+          <span class="status-chip device-count">Dispositivos online: <b id="deviceCount">0</b></span>
+        </div>
+        <div class="content-grid priority-grid">
+          <article class="panel gate-panel">
+            <div class="panel-title"><div><p class="eyebrow">VISUALIZAÇÃO DO EQUIPAMENTO</p><h3>Cancela automática</h3></div><span class="live-label"><i></i> <span id="gateCaption">Estado não confirmado</span></span></div>
+            <div class="gate-visual gate-visual-large"><div class="gate-post"></div><div class="gate-arm" id="gateArm"><span></span><span></span><span></span><span></span></div><div class="gate-base"></div><div class="road"></div></div>
+            <div class="gate-caption"><span>Representação ilustrativa — não substitui sensores físicos.</span><b id="gateState">Indisponível</b></div>
+            <div class="quick-controls"><button class="action-btn open" data-command="OPEN">↑ ABRIR</button><button class="action-btn close" data-command="CLOSE" disabled title="Bloqueado: falta proteção na zona de movimento.">↓ FECHAR</button></div>
+            <button class="secondary full-btn" id="modeBtn" type="button" style="margin-top:10px">⟳ Modo: aguardando o ESP32</button>
+            <p class="notice warning" id="safetyAlert" role="status">Segurança desconhecida: fechamento bloqueado até existir confirmação de um dispositivo de proteção adequado.</p>
+          </article>
+          <article class="panel quick-panel">
+            <div class="panel-title"><div><p class="eyebrow">STATUS DO SISTEMA</p><h3>Monitoramento rápido</h3></div></div>
+            <div class="compact-metric"><span>Sensor HC-SR04 (distância)</span><b id="motionState">Sem leitura</b><small id="motionTime">Aguardando leitura</small></div>
+            <div class="compact-metric"><span>Proteção da passagem</span><b id="safetyState">Desconhecida</b><small id="safetyDetail">Nenhum sensor de segurança confirmado</small></div>
+            <div class="compact-metric"><span>LED verde</span><b id="greenState">Desconhecido</b><small id="greenDetail">Estado recebido via MQTT</small></div>
+            <div class="compact-metric"><span>LED vermelho</span><b id="redState">Desconhecido</b><small id="redDetail">Estado recebido via MQTT</small></div>
+            <div class="compact-metric"><span>ESP32</span><b id="espState">Desconhecido</b><small id="lastSeen">Sem comunicação confirmada</small></div>
+            <button class="secondary full-btn" data-goto="mqtt">Configurar conexão MQTT</button>
+          </article>
+        </div>
+        <article class="panel"><div class="panel-title"><div><p class="eyebrow">ATIVIDADE RECENTE</p><h3>Últimos eventos</h3></div><button class="text-btn" data-goto="historico">Ver histórico →</button></div><div id="recentEvents" class="event-list"><p class="empty">Nenhum evento recebido nesta sessão.</p></div></article>
+      </section>
+
+      <section class="page" id="page-controle">
+        <div class="page-intro"><p class="eyebrow red">OPERAÇÃO</p><h2>Controle manual</h2><p class="muted">Abra a cancela pelo app. O fechamento está bloqueado porque o único HC-SR04 mede a aproximação e não protege toda a zona de movimento.</p></div>
+        <div class="control-layout">
+          <article class="panel"><p class="eyebrow">ESTADO ATUAL</p><h3 id="controlGateState">Indisponível</h3><p class="muted">Estado reportado em <span id="controlUpdated">—</span></p><div class="control-buttons"><button class="action-btn open" data-command="OPEN">↑ Abrir cancela</button><button class="action-btn close" data-command="CLOSE" disabled title="Bloqueado: falta proteção na zona de movimento.">↓ Fechar cancela</button></div><p class="notice">Não opere o mecanismo real sem supervisão, dispositivos de proteção apropriados e validação presencial do sistema.</p></article>
+          <article class="panel"><p class="eyebrow">RETORNO DO SISTEMA</p><h3>Fila de comandos</h3><div id="commandFeedback" class="empty">Nenhum comando enviado.</div></article>
+        </div>
+      </section>
+
+      <section class="page" id="page-monitoramento">
+        <div class="page-intro"><p class="eyebrow red">TELEMETRIA</p><h2>Monitoramento</h2><p class="muted">Estados independentes recebidos dos tópicos MQTT. Um valor só aparece como atual enquanto o ESP32 estiver enviando mensagens; depois disso ele é marcado como desatualizado.</p></div>
+        <div class="stats-grid three">
+          <article class="stat-card safety-monitor-card"><div class="stat-head"><span>SEGURANÇA DA PASSAGEM</span><span id="monitorSafetyDot" class="led"></span></div><strong id="monitorSafety">Desconhecida</strong><small id="monitorSafetyDetail">Proteção física não confirmada</small></article>
+          <article class="stat-card"><div class="stat-head"><span>SENSOR HC-SR04</span><span>⌁</span></div><strong id="monitorMotion">Sem leitura</strong><small>Última leitura: <span id="monitorMotionTime">—</span></small></article>
+          <article class="stat-card"><div class="stat-head"><span>LED VERDE</span><span class="led green" id="greenLamp2"></span></div><strong id="monitorGreen">Desconhecido</strong><small>Estado físico reportado</small></article>
+          <article class="stat-card"><div class="stat-head"><span>LED VERMELHO</span><span class="led red" id="redLamp2"></span></div><strong id="monitorRed">Desconhecido</strong><small>Estado físico reportado</small></article>
+        </div>
+        <article class="panel"><div class="panel-title"><h3>Mensagens recebidas</h3><span class="muted" id="messageCount">0 mensagens</span></div><div class="table-wrap"><table><thead><tr><th>Horário</th><th>Tópico</th><th>Payload</th></tr></thead><tbody id="messageRows"><tr><td colspan="3" class="empty">Aguardando mensagens MQTT.</td></tr></tbody></table></div></article>
+      </section>
+
+      <section class="page" id="page-automacao">
+        <div class="page-intro"><p class="eyebrow red">REGRAS DO SISTEMA</p><h2>Automação</h2><p class="muted">Automático: o HC-SR04 detecta a aproximação e abre a cancela. O fechamento permanece bloqueado até a instalação e validação de proteção adequada. Manual: abertura pelo app.</p></div>
+        <article class="panel narrow"><div class="panel-title"><div><p class="eyebrow">MODO AUTOMÁTICO</p><h3>Automação da cancela</h3></div><span class="mode-tag" id="autoModeTag">MODO DESCONHECIDO</span></div><label class="switch-row"><span><b>Modo automático</b><small>Ligado: abre ao detectar a aproximação. Desligado: abertura manual pelo app.</small></span><input type="checkbox" id="automationToggle"></label><div class="notice warning">O único HC-SR04 está apontado para a aproximação do veículo. Ele não monitora toda a zona de movimento da cancela; por isso o firmware e o dashboard bloqueiam FECHAR. Instale e valide proteção apropriada antes de habilitar o fechamento. O HC-SR04 não substitui dispositivos de segurança certificados.</div><p id="automationStatus" class="muted">Modo desconhecido: aguardando o ESP32.</p></article>
+      </section>
+
+      <section class="page" id="page-mqtt">
+        <div class="page-intro"><p class="eyebrow red">COMUNICAÇÃO</p><h2>Configuração MQTT</h2><p class="muted">Conecte o dashboard ao broker por MQTT sobre WebSocket.</p></div>
+        <div class="mqtt-layout">
+          <article class="panel"><div class="panel-title"><h3>Parâmetros do broker</h3><span class="mode-tag">WSS RECOMENDADO</span></div>
+            <form id="mqttForm" class="form-grid">
+              <label class="wide">Broker Host<input id="host" placeholder="broker.exemplo.com" autocomplete="off"></label>
+              <label>Porta WebSocket<input id="port" type="number" value="8084"></label>
+              <label>Protocolo<select id="protocol"><option value="wss">WSS (seguro)</option><option value="ws">WS (somente testes locais)</option></select></label>
+              <label class="wide">Caminho WebSocket<input id="path" value="/mqtt"></label>
+              <label>Client ID<input id="clientId" autocomplete="off"></label>
+              <label>Keep Alive (s)<input id="keepalive" type="number" value="60"></label>
+              <label class="wide">Usuário<input id="username" autocomplete="off"></label>
+              <label class="wide">Senha<input id="password" type="password" autocomplete="new-password"></label>
+              <label>QoS<select id="qos"><option value="0">0 — no máximo uma vez</option><option value="1">1 — pelo menos uma vez</option></select></label>
+              <div class="form-actions wide"><button class="primary" type="submit">Conectar</button><button class="secondary" type="button" id="disconnectBtn">Desconectar</button><button class="secondary" type="button" id="saveConfig">Salvar parâmetros</button><button class="secondary" type="button" id="testConnection">Testar conexão</button></div>
+            </form>
+            <p class="notice warning">Não salve senha em repositório público. A senha fica apenas na memória desta página e é apagada ao recarregar.</p>
+            <div class="connection-detail"><span>Broker MQTT</span><b id="mqttStatus">Desconectado</b></div>
+            <div class="connection-detail"><span>ESP32 (dispositivo)</span><b id="mqttEspStatus">Desconhecido</b></div>
+            <div class="connection-detail"><span>Última conexão</span><b id="mqttConnectedAt">—</b></div>
+            <div class="connection-detail"><span>Última mensagem</span><b id="mqttLastMessage">—</b></div><div class="connection-detail"><span>Segurança reportada</span><b id="mqttSafetyStatus">Desconhecida</b></div>
+          </article>
+          <article class="panel"><p class="eyebrow">TÓPICOS MQTT</p><h3>Assinaturas</h3><div class="topic-list" id="topicList"></div><p class="notice">Os tópicos são definidos em js/config.js e precisam ser idênticos aos de esp32/firmware/firmware.ino.</p></article>
+        </div>
+        <article class="panel"><div class="panel-title"><div><p class="eyebrow">ONDE ESTÁ A FALHA?</p><h3>Diagnóstico de comunicação</h3></div><span class="muted" id="diagSummary">—</span></div><div class="table-wrap"><table><thead><tr><th>Tópico</th><th>Última mensagem</th><th>Situação</th></tr></thead><tbody id="diagRows"></tbody></table></div><p class="notice" id="commandDiag">Nenhum comando enviado nesta sessão.</p></article>
+        <article class="panel"><div class="panel-title"><h3>Monitor de mensagens</h3><button class="text-btn" id="clearMessages">Limpar visualização</button></div><div class="table-wrap"><table><thead><tr><th>Horário</th><th>Direção</th><th>Tópico</th><th>Payload / resultado</th></tr></thead><tbody id="mqttRows"><tr><td colspan="4" class="empty">Nenhuma mensagem nesta sessão.</td></tr></tbody></table></div></article>
+      </section>
+
+      <section class="page" id="page-historico">
+        <div class="page-intro"><p class="eyebrow red">REGISTROS</p><h2>Histórico de eventos</h2><p class="muted">Eventos recebidos e ações realizadas nesta sessão.</p></div>
+        <article class="panel"><div class="toolbar"><input id="historySearch" placeholder="Pesquisar evento..."><button class="secondary" id="clearHistory">Limpar histórico</button></div><div class="table-wrap"><table><thead><tr><th>Data e hora</th><th>Evento</th><th>Dispositivo</th><th>Descrição</th></tr></thead><tbody id="historyRows"><tr><td colspan="4" class="empty">Nenhum evento registrado.</td></tr></tbody></table></div></article>
+      </section>
+
+      <section class="page" id="page-config">
+        <div class="page-intro"><p class="eyebrow red">PREFERÊNCIAS</p><h2>Configurações</h2></div>
+        <article class="panel narrow"><h3>Preferências do dashboard</h3><label class="switch-row"><span><b>Atualização visual automática</b><small>Atualizar os indicadores ao receber mensagens MQTT.</small></span><input type="checkbox" checked disabled></label><label class="switch-row"><span><b>Modo de demonstração</b><small>Não está habilitado neste pacote para evitar confusão com hardware real.</small></span><input type="checkbox" disabled></label><p class="notice">Os dados são mantidos apenas durante a sessão. A senha MQTT não é persistida.</p><button class="secondary" id="resetUi">Restaurar interface</button></article>
+      </section>
+
+      <section class="page" id="page-sobre">
+        <div class="page-intro"><p class="eyebrow red">INSTITUCIONAL</p><h2>Sobre o projeto</h2></div>
+        <article class="panel about"><img class="about-logo" src="assets/images/logo-ifpa.jpg" alt="Identidade visual do IFPA Campus Bragança"><p class="eyebrow red">IFPA · CAMPUS BRAGANÇA</p><h2>Sistema IoT de Controle de Cancela Automática</h2><p class="muted">Projeto acadêmico que demonstra conceitos de Internet das Coisas, comunicação entre dispositivos e monitoramento remoto utilizando ESP32 e MQTT.</p><div class="about-grid"><div><small>PROFESSOR ORIENTADOR</small><b>Marcus Vinicius Brito</b></div><div><small>INTEGRANTES</small><b>Nicolas Almeida · Dilvana · Emiliane · Jonilson</b></div><div><small>CURSO</small><b>Informática</b></div><div><small>ANO</small><b>2025</b></div><div><small>TECNOLOGIAS</small><b>ESP32 · Arduino · MQTT · WebSocket · HTML · CSS · JavaScript</b></div></div></article>
+      </section>
+      <footer>IFPA — Campus Bragança <span>Projeto IoT · Informática 2025</span></footer>
+    </main>
+  </div>
+  <button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="Fechar menu"></button>
+  <div class="toast" id="toast" role="status"></div>
+  <script type="module" src="js/app.js"></script>
+  <script>if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("service-worker.js").catch(err=>console.error("Service Worker:",err)));}</script>
+</body>
+</html>

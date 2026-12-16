@@ -39,6 +39,8 @@
 #include <ESP32Servo.h>
 #include <time.h>
 #include <Preferences.h>
+#include <WebServer.h>
+#include <Update.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASSWORD
@@ -46,6 +48,13 @@
 #error "Falta o arquivo secrets.h. Copie secrets.example.h para secrets.h e preencha os dados."
 #endif
 #include "ca_cert.h"   // EMQX_CA_CERT
+
+#ifndef WEB_USER
+#error "Defina WEB_USER em secrets.h (veja secrets.example.h)."
+#endif
+#ifndef WEB_PASSWORD
+#error "Defina WEB_PASSWORD em secrets.h com uma senha forte."
+#endif
 
 #define FW_VERSION "2.2.0"
 
@@ -64,8 +73,8 @@ static const int PIN_LED_VERDE    = 32;   // aceso = cancela ABERTA
 static const int PIN_LED_VERMELHO = 33;   // aceso = cancela fechada / em movimento / desconhecida
 
 // Servo
-static const int      ANGLE_CLOSED   = 90;   // conforme teste informado pelo usuario
-static const int      ANGLE_OPEN     = 0;    // conforme teste informado pelo usuario
+static int            ANGLE_CLOSED   = 90;   // conforme teste informado pelo usuario
+static int            ANGLE_OPEN     = 0;    // conforme teste informado pelo usuario
 static const int      SERVO_STEP_DEG = 1;    // graus por passo (movimento suave, sem travar o loop)
 static const uint32_t SERVO_STEP_MS  = 15;   // intervalo entre passos
 
@@ -74,11 +83,11 @@ static const uint32_t SENSOR_PERIOD_MS   = 100;     // uma leitura a cada 100 ms
 static const uint32_t ECHO_TIMEOUT_US    = 25000UL; // ~4,3 m; limita o bloqueio do pulseIn a 25 ms
 static const float    MIN_VALID_CM       = 2.0f;
 static const float    MAX_VALID_CM       = 400.0f;
-static const float    OBSTACLE_ON_CM     = 20.0f;   // <= 20 cm: carro/obstáculo PRESENTE (ajuste à sua maquete)
-static const float    OBSTACLE_OFF_CM    = 25.0f;   // >= 25 cm: livre (histerese contra oscilação)
+static float          OBSTACLE_ON_CM     = 20.0f;   // <= 20 cm: carro/obstáculo PRESENTE (ajuste à sua maquete)
+static float          OBSTACLE_OFF_CM    = 25.0f;   // >= 25 cm: livre (histerese contra oscilação)
 
 // Modo automático
-static const uint32_t AUTO_DETECT_MS      = 400;    // presença contínua por 0,4 s antes de abrir
+static uint32_t       AUTO_DETECT_MS      = 400;    // presença contínua por 0,4 s antes de abrir
 static const uint32_t SENSOR_FAULT_MS    = 10000;   // sem nenhum eco válido por 10 s => falha do sensor
 
 // Publicação (economia de mensagens)
@@ -133,6 +142,7 @@ enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
 
 enum Mode : uint8_t { MODE_MANUAL = 0, MODE_AUTO = 1 };
 static Preferences g_prefs;
+static WebServer g_web(80);
 static Mode     g_mode = MODE_AUTO;
 static int      g_pubMode = -1;
 static bool     g_presence = false;
@@ -568,6 +578,83 @@ static void handleCommand(const char* payload) {
 }
 
 // =====================================================================================
+//  PAINEL WEB LOCAL + CONFIGURACAO PERSISTENTE + OTA
+//  A edicao altera parametros armazenados na NVS. Codigo C++ novo ainda precisa
+//  ser compilado para .bin; o upload OTA evita o cabo USB, nao a compilacao.
+// =====================================================================================
+static bool webAuth() {
+  if (g_web.authenticate(WEB_USER, WEB_PASSWORD)) return true;
+  g_web.requestAuthentication();
+  return false;
+}
+
+static const char WEB_PAGE[] PROGMEM = R"HTML(
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#10151f"><title>Painel ESP32 | IFPA</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,Arial}*{box-sizing:border-box}body{margin:0;background:#0b1018;color:#eef3fa}.wrap{max-width:900px;margin:auto;padding:24px}.head,.card{background:#151d29;border:1px solid #283548;border-radius:16px;padding:20px;margin-bottom:16px}.head{display:flex;justify-content:space-between;gap:16px;align-items:center}.tag{color:#ff625c;font-size:12px;font-weight:800;letter-spacing:1.5px}h1{margin:5px 0;font-size:26px}h2{font-size:17px;margin:0 0 16px}.muted,small{color:#9eacbf}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}label{display:block;font-size:13px;color:#b8c5d6}input{width:100%;margin-top:7px;background:#0d1420;color:#fff;border:1px solid #34445b;border-radius:9px;padding:12px;font-size:16px}button{border:0;border-radius:9px;padding:12px 16px;font-weight:800;cursor:pointer;background:#e5231b;color:#fff}.secondary{background:#29384b}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.status{padding:10px;border-radius:9px;background:#0d1420;margin-top:12px;word-break:break-word}input[type=file]{padding:9px}.note{font-size:13px;line-height:1.5;color:#aebbd0}.wide{grid-column:1/-1}@media(max-width:600px){.grid{grid-template-columns:1fr}.head{display:block}.wrap{padding:13px}}
+</style></head><body><main class="wrap"><header class="head"><div><div class="tag">IFPA · PROJETO IoT</div><h1>Painel de gerenciamento ESP32</h1><div class="muted">Configuração local · OTA · Cancela automática</div></div><button class="secondary" onclick="loadConfig()">Atualizar</button></header>
+<section class="card"><h2>Estado do dispositivo</h2><div id="device" class="status">Carregando...</div></section>
+<section class="card"><h2>Configurações editáveis sem recompilar</h2><p class="note">Esses valores são gravados na memória do ESP32 e aplicados imediatamente. Alterar parâmetros não modifica o código-fonte C++.</p><form id="cfg"><div class="grid">
+<label>Distância para detectar (cm)<input name="on" type="number" min="5" max="100" step="1" required></label>
+<label>Distância para liberar detecção (cm)<input name="off" type="number" min="6" max="120" step="1" required></label>
+<label>Tempo de confirmação da presença (ms)<input name="detect" type="number" min="100" max="5000" step="50" required></label>
+<label>Ângulo da cancela fechada<input name="closed" type="number" min="0" max="180" required></label>
+<label>Ângulo da cancela aberta<input name="opened" type="number" min="0" max="180" required></label>
+</div><div class="actions"><button type="submit">Salvar configurações</button><button type="button" class="secondary" onclick="loadConfig()">Descartar alterações</button></div></form><div id="cfgMsg" class="status">—</div></section>
+<section class="card"><h2>Atualização de firmware OTA (.bin)</h2><p class="note">Compile o sketch no Arduino IDE para gerar o arquivo .bin uma vez. Depois, selecione esse arquivo aqui para atualizar o ESP32 pela rede Wi-Fi, sem cabo USB. O dispositivo reiniciará ao concluir.</p><form id="ota"><input type="file" name="firmware" accept=".bin,application/octet-stream" required><div class="actions"><button type="submit">Enviar firmware OTA</button></div></form><div id="otaMsg" class="status">Aguardando arquivo.</div></section>
+<p class="note">Acesso protegido por autenticação HTTP. Mantenha o ESP32 em uma rede confiável. O fechamento permanece bloqueado no firmware enquanto não houver proteção física adequada.</p></main>
+<script>
+async function loadConfig(){try{let r=await fetch('/api/config');if(!r.ok)throw Error('HTTP '+r.status);let d=await r.json();for(let [k,v] of Object.entries(d))document.querySelector(`[name="${k}"]`).value=v;document.getElementById('device').textContent=`IP: ${d.ip} · Firmware: ${d.fw} · Wi-Fi: conectado`; }catch(e){document.getElementById('device').textContent='Não foi possível ler as configurações: '+e}}
+document.getElementById('cfg').addEventListener('submit',async e=>{e.preventDefault();let f=new FormData(e.target),q=new URLSearchParams(f);let m=document.getElementById('cfgMsg');try{let r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:q});let t=await r.text();if(!r.ok)throw Error(t);m.textContent='Configurações salvas no ESP32.';loadConfig()}catch(x){m.textContent='Erro: '+x}});
+document.getElementById('ota').addEventListener('submit',async e=>{e.preventDefault();let file=e.target.firmware.files[0];if(!file)return;let m=document.getElementById('otaMsg');if(!confirm('Atualizar o firmware e reiniciar o ESP32?'))return;let fd=new FormData();fd.append('firmware',file);m.textContent='Enviando '+file.name+'... não desligue o ESP32.';try{let r=await fetch('/update',{method:'POST',body:fd});let t=await r.text();m.textContent=r.ok?t:'Falha: '+t}catch(x){m.textContent='Conexão interrompida: '+x+'. Verifique o ESP32.'}});loadConfig();
+</script></body></html>
+)HTML";
+
+static void loadWebConfig() {
+  OBSTACLE_ON_CM = g_prefs.getFloat("distOn", 20.0f);
+  OBSTACLE_OFF_CM = g_prefs.getFloat("distOff", 25.0f);
+  AUTO_DETECT_MS = g_prefs.getUInt("detectMs", 400);
+  ANGLE_CLOSED = g_prefs.getInt("aClosed", 90);
+  ANGLE_OPEN = g_prefs.getInt("aOpen", 0);
+  if (OBSTACLE_OFF_CM <= OBSTACLE_ON_CM) OBSTACLE_OFF_CM = OBSTACLE_ON_CM + 5.0f;
+}
+
+static void setupWebPanel() {
+  g_web.on("/", HTTP_GET, [](){ if(!webAuth()) return; g_web.send_P(200,"text/html; charset=utf-8",WEB_PAGE); });
+  g_web.on("/api/config", HTTP_GET, [](){
+    if(!webAuth()) return;
+    char json[240];
+    snprintf(json,sizeof(json),"{\"on\":%.0f,\"off\":%.0f,\"detect\":%lu,\"closed\":%d,\"opened\":%d,\"ip\":\"%s\",\"fw\":\"%s\"}",OBSTACLE_ON_CM,OBSTACLE_OFF_CM,(unsigned long)AUTO_DETECT_MS,ANGLE_CLOSED,ANGLE_OPEN,WiFi.localIP().toString().c_str(),FW_VERSION);
+    g_web.send(200,"application/json",json);
+  });
+  g_web.on("/api/config", HTTP_POST, [](){
+    if(!webAuth()) return;
+    if(!g_web.hasArg("on")||!g_web.hasArg("off")||!g_web.hasArg("detect")||!g_web.hasArg("closed")||!g_web.hasArg("opened")){g_web.send(400,"text/plain","Parametros ausentes");return;}
+    float on=g_web.arg("on").toFloat(), off=g_web.arg("off").toFloat();
+    uint32_t detect=(uint32_t)g_web.arg("detect").toInt(); int closed=g_web.arg("closed").toInt(), opened=g_web.arg("opened").toInt();
+    if(on<5||on>100||off<=on||off>120||detect<100||detect>5000||closed<0||closed>180||opened<0||opened>180||closed==opened){g_web.send(400,"text/plain","Valores fora dos limites ou inconsistentes");return;}
+    OBSTACLE_ON_CM=on; OBSTACLE_OFF_CM=off; AUTO_DETECT_MS=detect; ANGLE_CLOSED=closed; ANGLE_OPEN=opened;
+    g_prefs.putFloat("distOn",on);g_prefs.putFloat("distOff",off);g_prefs.putUInt("detectMs",detect);g_prefs.putInt("aClosed",closed);g_prefs.putInt("aOpen",opened);
+    g_web.send(200,"text/plain","OK");
+  });
+  g_web.on("/update", HTTP_POST, [](){
+    if(!webAuth()) return;
+    bool ok=!Update.hasError();
+    g_web.send(ok?200:500,"text/plain",ok?"Atualizacao concluida. Reiniciando...":"Falha na atualizacao OTA.");
+    if(ok){delay(700);ESP.restart();}
+  }, [](){
+    if(!webAuth()) return;
+    HTTPUpload& upload=g_web.upload();
+    if(upload.status==UPLOAD_FILE_START){Serial.printf("[OTA] Recebendo: %s\n",upload.filename.c_str());if(!Update.begin(UPDATE_SIZE_UNKNOWN))Update.printError(Serial);}
+    else if(upload.status==UPLOAD_FILE_WRITE){if(Update.write(upload.buf,upload.currentSize)!=upload.currentSize)Update.printError(Serial);}
+    else if(upload.status==UPLOAD_FILE_END){if(Update.end(true))Serial.printf("[OTA] Atualizacao recebida: %u bytes\n",upload.totalSize);else Update.printError(Serial);}
+    else if(upload.status==UPLOAD_FILE_ABORTED){Update.abort();Serial.println("[OTA] Envio cancelado.");}
+  });
+  g_web.begin();
+  Serial.println("[WEB] Painel ESP32 ativo na porta 80 (autenticacao HTTP habilitada).");
+}
+
+// =====================================================================================
 //  setup / loop
 // =====================================================================================
 void setup() {
@@ -589,13 +676,15 @@ void setup() {
   ESP32PWM::allocateTimer(0);
   g_servo.setPeriodHertz(50);
   g_servo.attach(PIN_SERVO, 500, 2400);
-  g_servo.write(ANGLE_CLOSED);                   // posição inicial assumida: FECHADA
-  Serial.printf("[CANCELA] Estado atual: FECHADA (posicao inicial assumida, angulo %d)\n", ANGLE_CLOSED);
+  // A posicao inicial sera aplicada apos carregar os parametros salvos na NVS.
 
   snprintf(g_clientId, sizeof(g_clientId), "ifpa-esp32-%012llX", (unsigned long long)ESP.getEfuseMac());
   Serial.printf("[MQTT] Client ID do ESP32: %s\n", g_clientId);
 
   g_prefs.begin("cancela", false);
+  loadWebConfig();
+  g_angle = ANGLE_CLOSED; g_target = ANGLE_CLOSED; g_servo.write(g_angle);
+  Serial.printf("[CANCELA] Estado inicial assumido: FECHADA (angulo %d)\n", ANGLE_CLOSED);
   g_mode = (g_prefs.getUChar("mode", (uint8_t)MODE_AUTO) == (uint8_t)MODE_MANUAL) ? MODE_MANUAL : MODE_AUTO;
   Serial.printf("[MODO] Modo atual: %s (salvo na memoria)\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
 
@@ -603,10 +692,12 @@ void setup() {
   g_qIn  = xQueueCreate(4, sizeof(InMsg));
   g_lastValidMs = millis();
 
-  xTaskCreate(netTask, "net", 12288, nullptr, 1, nullptr);   // Wi-Fi + MQTT em segundo plano
+  xTaskCreate(netTask, "net", 12288, nullptr, 1, nullptr);
+  setupWebPanel();   // Wi-Fi + MQTT em segundo plano
 }
 
 void loop() {
+  g_web.handleClient();
   const uint32_t now = millis();
 
   sensorStep(now);
