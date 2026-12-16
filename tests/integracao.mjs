@@ -34,7 +34,7 @@ c.emit("connect");
 assert.deepEqual(c.subs,SUBSCRIPTIONS);
 function send(t,p,ret=false,client=c){client.emit("message",t,Buffer.from(JSON.stringify(p)),{retain:ret})}
 const session="ABCDEF1234567890-00000001";
-const hb={online:true,session,uptime_s:100,fw:"2.3.0"};
+const hb={online:true,session,uptime_s:100,fw:"2.4.0"};
 assert.equal(open.disabled,true);
 send(TOPICS.esp,hb,true);assert.equal(open.disabled,true);
 send(TOPICS.esp,hb);assert.equal(open.disabled,false);assert.equal(close.disabled,true);
@@ -51,6 +51,12 @@ send(TOPICS.events,{...result,request_id:"wrong"});assert.equal(open.disabled,tr
 send(TOPICS.events,result,true);assert.equal(open.disabled,true);
 send(TOPICS.events,result);assert.equal(open.disabled,false);
 assert.match(nodes("commandFeedback").textContent,/aceitou/);
+const ready={state:"demo_ready",demo_mode:true,sensor_installed:false,close_permitted:true,obstacle:false};
+send(TOPICS.safety,ready,true);assert.equal(close.disabled,true);
+send(TOPICS.safety,ready);assert.equal(close.disabled,false);
+send(TOPICS.safety,{...ready,state:"obstacle",close_permitted:false,obstacle:true});assert.equal(close.disabled,true);
+send(TOPICS.safety,{...ready,state:"demo_wait",close_permitted:false,obstacle:null});assert.equal(close.disabled,true);
+
 send(TOPICS.esp,{online:false});assert.equal(open.disabled,true);assert.equal(close.disabled,true);
 c.emit("close");assert.equal(nodes("mqttStatus").textContent,"Desconectado");
 c.emit("reconnect");c.emit("connect");send(TOPICS.esp,{...hb,session:"ABCDEF1234567890-00000002"});

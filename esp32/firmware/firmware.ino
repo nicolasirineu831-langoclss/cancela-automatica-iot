@@ -7,22 +7,22 @@
 
   O QUE ESTE FIRMWARE FAZ
   - Conecta ao Wi-Fi e ao HiveMQ público via MQTT TCP (1883). TLS opcional para broker privado.
-  - Assina cancela/comando e recebe OPEN/AUTO/MANUAL com ID e sessão. CLOSE é sempre recusado.
+  - Assina comandos OPEN/CLOSE/AUTO/MANUAL com ID e sessão.
   - Lê o HC-SR04 continuamente e publica a distância em cancela/sensor.
-  - MODO AUTOMÁTICO: o HC-SR04 detecta a aproximacao e solicita abertura. O fechamento fica
-    bloqueado porque este sensor nao monitora toda a zona de movimento da cancela.
-  - MODO MANUAL: OPEN funciona pelos comandos do app; CLOSE e recusado localmente ate instalar
-    protecao adequada na zona de movimento. AUTO / MANUAL e salvo na memoria do ESP32.
+  - MODO AUTOMÁTICO (MAQUETE): abre por aproximação e fecha após 5 s consecutivos sem veículo.
+  - MODO MANUAL: abre e fecha pelo app; o fechamento exige 5 s sem aproximação.
   - Publica estado da cancela, estado real dos LEDs, segurança, eventos e status do ESP32.
   - Toda a rede roda numa tarefa separada: se o Wi-Fi ou o MQTT caírem, o sensor, o servo e os
     LEDs continuam funcionando e a reconexão é tentada em segundo plano (com espera crescente).
 
-  SEGURANÇA LOCAL (independente do dashboard)
-  - CLOSE e recusado sempre nesta configuracao: o unico HC-SR04 esta voltado para aproximacao,
-    nao para a zona de movimento da cancela.
-  - O sensor de aproximacao nao e tratado como sensor de protecao. O fechamento so deve ser
-    habilitado apos instalar e validar protecao adequada, fim de curso e parada de emergencia.
-  - O servo nao tem realimentacao de posicao: o estado ABERTA/FECHADA reflete o angulo comandado.
+  ATENÇÃO — SOMENTE MAQUETE DIDÁTICA DE BAIXA FORÇA E SUPERVISIONADA
+  - O HC-SR04 não protege a zona de movimento; sem eco não prova ausência de pessoas.
+  - Para simular a saída do veículo, aceita sem eco breve apenas após confirmação de presença
+    nesta abertura. Se houver falha prolongada, reabre ou permanece aberta.
+  - NÃO use este código em cancela real: feche apenas em maquete, sem mecanismo real,
+    sem possibilidade de aprisionamento e com supervisão. Use broker privado e proteção
+    independente validada por responsável técnico em qualquer equipamento real.
+  - O servo não tem realimentação de posição: ABERTA/FECHADA é o ângulo comandado.
 
   BIBLIOTECAS (Arduino IDE -> Gerenciar Bibliotecas)
   - PubSubClient (Nick O'Leary)
@@ -64,6 +64,11 @@
 #define WEB_USER "admin"
 #define WEB_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"
 
+// APENAS para demonstração com maquete de baixa força e supervisionada.
+#define MAQUETE_FECHAMENTO 1
+#define MAQUETE_SEM_ECO_LIBERA 1  // 0 exige distância válida >= limite de liberação.
+#define AUTO_CLOSE_MS 5000UL     // 5 segundos consecutivos sem aproximação.
+
 // =====================================================================================
 // TIPOS E PROTÓTIPOS — antes de qualquer função (compatibilidade Arduino IDE).
 // Evita a geração automática de protótipos antes da definição de GateState.
@@ -72,6 +77,18 @@ struct OutMsg { char topic[100]; char payload[384]; bool retain; };
 struct InMsg  { char payload[320]; uint32_t seq; };
 enum GateState : uint8_t { G_CLOSED, G_OPENING, G_OPEN, G_CLOSING };
 enum Mode : uint8_t { MODE_MANUAL = 0, MODE_AUTO = 1 };
+struct DemoCloseTimer {
+  bool counting = false;
+  uint32_t since = 0;
+  void reset() { counting = false; since = 0; }
+  void update(bool eligible, uint32_t now) {
+    if (!eligible) { reset(); return; }
+    if (!counting) { counting = true; since = now; }
+  }
+  bool ready(uint32_t now, uint32_t interval) const {
+    return counting && (uint32_t)(now - since) >= interval;
+  }
+};
 struct CommandRecord {
   char id[41];
   char command[8];
@@ -87,6 +104,10 @@ static void formatSession(char* buf, size_t n, uint32_t seq);
 static const char* gateName(GateState s);
 static const char* gateNamePt(GateState s);
 static int safetyCode();
+static bool demoNear();
+static bool demoClear(uint32_t now);
+static bool demoCanClose(uint32_t now);
+static bool startClosing(uint32_t now);
 static bool mqttPublish(const char* topic, const char* payload, bool retain);
 static void publishEvent(const char* name, const char* command = nullptr, const char* reason = nullptr);
 static void publishGate();
@@ -198,7 +219,7 @@ CAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
 
 #endif
 
-#define FW_VERSION "2.3.1"
+#define FW_VERSION "2.4.0"
 
 // =====================================================================================
 //  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
@@ -312,6 +333,11 @@ static uint32_t g_lastValidMs = 0;
 static uint32_t g_lastSampleMs = 0;
 static bool     g_obstacle   = false;
 static bool     g_sensorFault = false;
+static bool     g_rawNear = false;
+static float    g_rawDistance = -1.0f;
+static bool     g_allNoEcho = false;
+static bool     g_seenNearCycle = false;
+static DemoCloseTimer g_closeTimer;
 
 // último valor entregue à fila de publicação (-1 = ainda não publicado)
 static int      g_pubGate = -1, g_pubGreen = -1, g_pubRed = -1, g_pubSafety = -1;
@@ -326,7 +352,29 @@ static const char* gateName(GateState s) {
 static const char* gateNamePt(GateState s) {
   switch (s) { case G_CLOSED: return "FECHADA"; case G_OPENING: return "ABRINDO"; case G_OPEN: return "ABERTA"; default: return "FECHANDO"; }
 }
-static int safetyCode() { return 3; }   // 3 = desconhecida: HC-SR04 aponta para aproximacao, nao protege o curso da cancela
+static bool demoNear() {
+  return g_rawNear || (g_distValid && g_obstacle);
+}
+static bool demoClear(uint32_t now) {
+  if (!MAQUETE_FECHAMENTO || g_sensorFault || demoNear() ||
+      (uint32_t)(now-g_lastSampleMs) > SENSOR_PERIOD_MS*4) return false;
+  // Distância válida além da faixa de liberação (não basta uma leitura inválida).
+  if (g_distValid && g_rawDistance >= OBSTACLE_OFF_CM && g_distance >= OBSTACLE_OFF_CM) return true;
+  // Sem eco breve só simula retirada de um objeto numa maquete após presença confirmada.
+  // Não constitui confirmação de segurança nem permite utilização numa cancela real.
+  return MAQUETE_SEM_ECO_LIBERA && g_allNoEcho && g_seenNearCycle &&
+         (uint32_t)(now-g_lastValidMs) < SENSOR_FAULT_MS;
+}
+static bool demoCanClose(uint32_t now) {
+  return g_gate == G_OPEN && demoClear(now) && g_closeTimer.ready(now,AUTO_CLOSE_MS);
+}
+static int safetyCode() {
+  if (!MAQUETE_FECHAMENTO) return 3; // desconhecido, como na versão anterior
+  if (g_sensorFault) return 4;       // eco ausente por período prolongado
+  if (demoNear()) return 0;
+  if (demoCanClose(millis())) return 2;
+  return 1;                         // maquete: aguardando intervalo / movimento
+}
 
 // =====================================================================================
 //  Publicação (apenas coloca na fila; a tarefa de rede envia)
@@ -376,12 +424,15 @@ static void publishLeds() {
 }
 
 static void publishSafety() {
-  // O HC-SR04 instalado mede a aproximacao do veiculo. Ele nao monitora
-  // toda a zona de movimento da cancela; portanto nunca autoriza fechamento.
-  const char* b = "{\"state\":\"unknown\",\"sensor_installed\":false,\"obstacle\":null,\"close_permitted\":false,\"detail\":\"HC-SR04 mede aproximacao; protecao da area de movimento nao instalada\"}";
-  if (mqttPublish(T_SAFETY, b, true)) g_pubSafety = safetyCode();
+  // Não anunciar proteção física certificada: trata-se da lógica de uma maquete.
+  const int code = safetyCode();
+  const char* state = code==0?"obstacle":code==1?"demo_wait":code==2?"demo_ready":code==4?"fault":"unknown";
+  const char* detail = code==0?"Aproximacao detectada":code==1?"Maquete: aguarde cinco segundos sem aproximacao":code==2?"Maquete: intervalo de cinco segundos concluido":code==4?"Sem eco prolongado; movimento de fechamento bloqueado":"Protecao fisica nao confirmada";
+  char b[320];
+  snprintf(b,sizeof(b),"{\"state\":\"%s\",\"demo_mode\":%s,\"sensor_installed\":false,\"obstacle\":%s,\"close_permitted\":%s,\"detail\":\"%s\"}",
+           state,MAQUETE_FECHAMENTO?"true":"false",code==0?"true":(code==2?"false":"null"),code==2?"true":"false",detail);
+  if (mqttPublish(T_SAFETY,b,true)) g_pubSafety=code;
 }
-
 static void publishSensor(uint32_t now) {
   char b[64];
   if (g_distValid) snprintf(b, sizeof(b), "{\"distance_cm\":%.1f,\"valid\":true}", g_distance);
@@ -573,7 +624,8 @@ static float readDistanceOnce() {
   const unsigned long us = pulseIn(PIN_ECHO, HIGH, ECHO_TIMEOUT_US);
   if (us == 0) return -1;                     // sem eco
   const float cm = us * 0.0343f / 2.0f;
-  if (cm < MIN_VALID_CM || cm > MAX_VALID_CM) return -1;
+  if (cm < MIN_VALID_CM) return -2; // eco próximo demais: não equivale a área livre
+  if (cm > MAX_VALID_CM) return -3; // retorno fora da faixa: não equivale a ausência de eco
   return cm;
 }
 
@@ -581,8 +633,12 @@ static void sensorStep(uint32_t now) {
   if (now - g_lastSampleMs < SENSOR_PERIOD_MS) return;
   g_lastSampleMs = now;
 
-  g_win[g_winIdx] = readDistanceOnce();
+  g_rawDistance = readDistanceOnce();
+  g_rawNear = (g_rawDistance == -2.0f) || (g_rawDistance > 0 && g_rawDistance <= OBSTACLE_ON_CM);
+  g_win[g_winIdx] = g_rawDistance;
   g_winIdx = (g_winIdx + 1) % 3;
+  g_allNoEcho = g_win[0] == -1.0f && g_win[1] == -1.0f && g_win[2] == -1.0f;
+  if (g_gate != G_CLOSED && g_rawDistance > 0 && g_rawDistance <= OBSTACLE_ON_CM) g_seenNearCycle = true;
 
   float v[3]; int n = 0;
   for (int i = 0; i < 3; i++) if (g_win[i] > 0) v[n++] = g_win[i];
@@ -634,19 +690,31 @@ static void updateLeds() {
 static void setGate(GateState s) {
   if (g_gate == s) return;
   g_gate = s;
+  if (s == G_CLOSED) { g_seenNearCycle=false; g_closeTimer.reset(); }
+  if (s == G_OPEN) g_closeTimer.reset();
   Serial.printf("[CANCELA] Estado atual: %s (angulo %d)\n", gateNamePt(s), g_angle);
   updateLeds();
   publishGate();
 }
 
-static void startOpening() { g_target = ANGLE_OPEN;   setGate(G_OPENING); }
+static void startOpening() {
+  if (g_distValid && g_obstacle) g_seenNearCycle=true;
+  g_closeTimer.reset();
+  g_target=ANGLE_OPEN; setGate(G_OPENING);
+}
+static bool startClosing(uint32_t now) {
+  if (!demoCanClose(now)) return false;
+  g_closeTimer.reset();
+  g_target=ANGLE_CLOSED; setGate(G_CLOSING);
+  return true;
+}
 
 static void gateStep(uint32_t now) {
   if (g_gate != G_OPENING && g_gate != G_CLOSING) return;
 
-  if (g_gate == G_CLOSING && (g_obstacle || g_sensorFault)) {      // proteção durante o fechamento
+  if (g_gate == G_CLOSING && !demoClear(now)) { // reação da maquete, não proteção certificada
     Serial.println("[CANCELA] Obstaculo/falha durante o fechamento: parando e reabrindo.");
-    publishEvent("close_aborted", "CLOSE", g_sensorFault ? "sensor_fault" : "obstacle");
+    publishEvent("close_aborted", "CLOSE", g_sensorFault ? "sensor_fault" : (demoNear() ? "obstacle" : "reading_uncertain"));
     startOpening();
     return;
   }
@@ -661,23 +729,29 @@ static void gateStep(uint32_t now) {
 }
 
 // =====================================================================================
-//  Modo automatico: detecta a aproximacao e solicita abertura; nao fecha
+//  Modo automatico — abertura por aproximacao, fechamento da maquete apos 5 s
 // =====================================================================================
 static void autoStep(uint32_t now) {
-  if (g_obstacle) {
-    if (!g_presence) { g_presence = true; g_presenceStartMs = now; }
-  } else {
-    g_presence = false;
-  }
+  const bool near = demoNear();
+  if (near) {
+    if (!g_presence) { g_presence=true; g_presenceStartMs=now; }
+  } else g_presence=false;
+
+  // Em ambos os modos, a contagem começa apenas com a cancela totalmente aberta.
+  // Qualquer nova aproximação ou leitura incerta reinicia os cinco segundos.
+  g_closeTimer.update(g_gate==G_OPEN && demoClear(now),now);
   if (g_mode != MODE_AUTO || g_sensorFault) return;
 
-  // O sensor aponta para a aproximacao: pode solicitar abertura,
-  // mas nao pode declarar livre a zona de movimento para fechar.
-  if (g_presence && (now - g_presenceStartMs) >= AUTO_DETECT_MS &&
-      (g_gate == G_CLOSED || g_gate == G_CLOSING)) {
-    Serial.println("[AUTO] Veiculo detectado na aproximacao: abrindo a cancela.");
-    publishEvent("auto_open", nullptr, "vehicle_approach_detected");
+  if (g_presence && (uint32_t)(now-g_presenceStartMs)>=AUTO_DETECT_MS &&
+      (g_gate==G_CLOSED || g_gate==G_CLOSING)) {
+    Serial.println("[AUTO] Veiculo detectado: abrindo a cancela.");
+    publishEvent("auto_open",nullptr,"vehicle_approach_detected");
     startOpening();
+  } else if (g_gate == G_OPEN && demoCanClose(now)) {
+    if (startClosing(now)) {
+      Serial.println("[AUTO] Cinco segundos sem aproximacao: fechando a maquete.");
+      publishEvent("auto_close","CLOSE","clear_5_seconds");
+    }
   }
 }
 
@@ -729,8 +803,10 @@ static void handleCommand(const char* payload,uint32_t seq) {
   if (!recentCommand(doc["issued_uptime_s"].as<int64_t>(),(int64_t)(millis()/1000UL))) {
     Serial.println("[CMD] Comando expirado ou tempo de atividade incorreto.");
   } else if (!strcmp(cmd,"CLOSE")) {
-    r.reason="movement_zone_protection_not_installed";
-    publishSafety();
+    if (g_gate==G_CLOSED) { r.accepted=true; r.reason="already_closed"; }
+    else if (startClosing(millis())) { r.accepted=true; r.reason="demo_close_requested"; }
+    else r.reason="demo_wait_5_seconds_or_obstacle";
+    publishGate(); publishSafety();
   } else if (!strcmp(cmd,"OPEN")) {
     if (g_gate!=G_OPEN && g_gate!=G_OPENING) startOpening();
     publishGate();
@@ -771,7 +847,7 @@ static const char WEB_PAGE[] PROGMEM = R"HTML(
 <label>Ângulo da cancela aberta<input name="opened" type="number" min="0" max="180" required></label>
 </div><div class="actions"><button type="submit">Salvar configurações</button><button type="button" class="secondary" onclick="loadConfig()">Descartar alterações</button></div></form><div id="cfgMsg" class="status">—</div></section>
 <section class="card"><h2>Atualização de firmware OTA (.bin)</h2><p class="note">Compile o sketch no Arduino IDE para gerar o arquivo .bin uma vez. Depois, selecione esse arquivo aqui para atualizar o ESP32 pela rede Wi-Fi, sem cabo USB. O dispositivo reiniciará ao concluir.</p><form id="ota"><input type="file" name="firmware" accept=".bin,application/octet-stream" required><div class="actions"><button type="submit">Enviar firmware OTA</button></div></form><div id="otaMsg" class="status">Aguardando arquivo.</div></section>
-<p class="note">Acesso protegido por autenticação HTTP. Mantenha o ESP32 em uma rede confiável. O fechamento permanece bloqueado no firmware enquanto não houver proteção física adequada.</p></main>
+<p class="note">Acesso protegido por autenticação HTTP. Mantenha o ESP32 em uma rede confiável. Fechamento de demonstração após cinco segundos sem aproximação. Não use este firmware em mecanismo real.</p></main>
 <script>
 async function loadConfig(){try{let r=await fetch('/api/config');if(!r.ok)throw Error('HTTP '+r.status);let d=await r.json();for(let [k,v] of Object.entries(d))document.querySelector(`[name="${k}"]`).value=v;document.getElementById('device').textContent=`IP: ${d.ip} · Firmware: ${d.fw} · Wi-Fi: conectado`; }catch(e){document.getElementById('device').textContent='Não foi possível ler as configurações: '+e}}
 document.getElementById('cfg').addEventListener('submit',async e=>{e.preventDefault();let f=new FormData(e.target),q=new URLSearchParams(f);let m=document.getElementById('cfgMsg');try{let r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:q});let t=await r.text();if(!r.ok)throw Error(t);m.textContent='Configurações salvas no ESP32.';loadConfig()}catch(x){m.textContent='Erro: '+x}});

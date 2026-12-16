@@ -78,13 +78,16 @@ export function parseSafety(data) {
   const obstacle = d.obstacle === undefined || d.obstacle === null ? null : toBool(d.obstacle);
   const installed = toBool(d.sensor_installed ?? d.sensorInstalled ?? false) === true;
   const permitted = toBool(d.close_permitted ?? d.closePermitted ?? false) === true;
+  const demoMode = d.demo_mode === true;
   let normalized = "unknown";
   if (obstacle === true || rawState.includes("obstacle") || rawState.includes("ocup")) normalized = "obstacle";
   else if (rawState.includes("fault") || rawState.includes("falha")) normalized = "fault";
+  else if (demoMode && rawState === "demo_ready" && permitted && obstacle === false) normalized = "demo_ready";
+  else if (demoMode && rawState === "demo_wait") normalized = "demo_wait";
   else if (rawState.includes("blocked") || rawState.includes("bloque")) normalized = "blocked";
   else if ((rawState.includes("free") || rawState.includes("livre")) && installed && permitted && obstacle === false) normalized = "free";
   const detail = String(d.detail ?? d.reason ?? (installed ? "Aguardando confirmação segura" : "Sensor de proteção não instalado ou não informado"));
-  return { state: normalized, obstacle, sensorInstalled: installed, closePermitted: permitted, detail };
+  return { state: normalized, obstacle, sensorInstalled: installed, closePermitted: permitted, demoMode, detail };
 }
 
 // Modo de operação: {"mode":"AUTO"} | "MANUAL" | "automatico" ...  (null = não reconhecido)

@@ -1,8 +1,8 @@
 # Firmware ESP32 — Cancela IoT IFPA
 
-1. Abra **esp32/firmware/firmware.ino** na Arduino IDE. Deixe `command_protocol.h`, `ca_cert.h` e `secrets.h` na pasta firmware. O arquivo de firmware antigo duplicado foi removido.
+1. Abra **esp32/firmware/firmware.ino** na Arduino IDE. O sketch é autossuficiente e contém as configurações Wi-Fi, MQTT e protocolo. O arquivo de firmware antigo duplicado foi removido.
 2. Instale o pacote de placas ESP32 da Espressif Systems. Instale **PubSubClient 2.8+**, **ESP32Servo** compatível com o pacote de placas e **ArduinoJson 7.x**.
-3. Copie `secrets.example.h` para `secrets.h` e preencha a rede Wi-Fi de 2,4 GHz. Edite também WEB_USER/WEB_PASSWORD com senha exclusiva para o painel local. Para HiveMQ público deixe MQTT_USE_TLS=0, host broker.hivemq.com, porta 1883 e usuário/senha MQTT vazios.
+3. Preencha WIFI_SSID e WIFI_PASSWORD no início do próprio firmware.ino para a rede Wi-Fi de 2,4 GHz. Edite também WEB_USER/WEB_PASSWORD com senha exclusiva para o painel local. Para HiveMQ público deixe MQTT_USE_TLS=0, host broker.hivemq.com, porta 1883 e usuário/senha MQTT vazios.
 4. Confira os pinos reais, compile e grave para seu modelo ESP32. Os pinos foram preservados da última versão do repositório:
 
 | Sinal | GPIO |
@@ -16,7 +16,7 @@
 Ângulo fechado: 90°; aberto: 0°. Teste com o braço mecânico removido do eixo. O ECHO precisa de adequação de tensão à entrada de 3,3 V; use montagem validada e alimentação do servo adequada. A placa não tem sensor de confirmação de posição mecânica.
 
 5. Monitor Serial em **115200**. Procure Wi-Fi conectado, IP, conexão MQTT e solicitação de assinatura do comando.
-6. O HiveMQ TCP não depende de NTP. A validade dos comandos usa o tempo de atividade recebido no heartbeat e um identificador de sessão. Um broker privado TLS é opcional: altere host, porta, MQTT_USE_TLS=1, autenticação e CA do deployment em ca_cert.h; nesse caso NTP é necessário para validar o certificado.
+6. O HiveMQ TCP não depende de NTP. A validade dos comandos usa o tempo de atividade recebido no heartbeat e um identificador de sessão. Um broker privado TLS é opcional: altere host, porta, MQTT_USE_TLS=1, autenticação e CA do deployment na constante do sketch; nesse caso NTP é necessário para validar o certificado.
 
 ## Diagnóstico
 | Resultado | Próximo passo |

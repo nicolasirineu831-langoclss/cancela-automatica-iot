@@ -38,7 +38,11 @@ function effectiveSafety(){
   if(topicLive(TOPICS.safety))return state.safety;
   return {state:"unknown",obstacle:null,sensorInstalled:false,closePermitted:false,detail:"ESP32 sem comunicação ao vivo: proteção não confirmada"};
 }
-function closeAllowed(){return false} // Bloqueado nesta montagem: o HC-SR04 mede aproximacao, nao a zona de movimento.
+function closeAllowed(){
+  const safe=effectiveSafety();
+  return commandReady() && topicLive(TOPICS.gate) && state.gateRaw==="OPEN" &&
+    safe.demoMode===true && safe.state==="demo_ready" && safe.closePermitted===true && safe.obstacle===false;
+}
 function espView(){
   if(!brokerUp)return{text:"Desconhecido",kind:"unknown",detail:"Sem conexão com o broker"};
   if(state.esp===false)return{text:"Desconectado",kind:"danger",detail:"O broker informou que o ESP32 está offline"};
@@ -54,14 +58,16 @@ function renderSafety(){
   const safe=effectiveSafety();let label="Desconhecida",detail=safe.detail||"Proteção física não confirmada",kind="unknown";
   if(safe.state==="obstacle"){label="Obstáculo detectado";detail=safe.detail||"Fechamento bloqueado pelo estado reportado";kind="danger"}
   else if(safe.state==="free"&&safe.sensorInstalled&&safe.closePermitted){label="Área livre";detail=safe.detail||"Proteção instalada e permissão reportada pelo controlador";kind="good"}
+  else if(safe.state==="demo_ready"){label="Maquete: fechamento liberado";kind="warn"}
+  else if(safe.state==="demo_wait"){label="Maquete: aguardando";kind="warn"}
   else if(safe.state==="fault"){label="Falha no sensor";detail=safe.detail||"Falha informada pelo dispositivo";kind="danger"}
   else if(safe.state==="blocked"){label="Fechamento bloqueado";detail=safe.detail||"Controlador não autorizou o fechamento";kind="warn"}
   setText("safetyState",label);setText("safetyDetail",detail);setText("safetyChipText",label);
   setText("monitorSafety",label);setText("monitorSafetyDetail",detail);setText("mqttSafetyStatus",label);
   setDot("safetyChipDot",kind);if($("monitorSafetyDot"))$("monitorSafetyDot").className="led "+(kind==="good"?"green on":kind==="danger"?"red on":"");
-  const alert=$("safetyAlert");if(alert){alert.className="notice "+(kind==="good"?"safe":kind==="danger"?"danger":"warning");alert.textContent=kind==="good"?"Proteção reportada como instalada e área livre. O controlador (ESP32) ainda confere o obstáculo antes de fechar.":`FECHAMENTO BLOQUEADO: ${label.toUpperCase()}. ${detail}.`}
+  const alert=$("safetyAlert");if(alert){alert.className="notice "+(kind==="good"?"safe":kind==="danger"?"danger":"warning");alert.textContent=safe.demoMode===true?`${label}. ${detail}. Somente maquete didática.`:kind==="good"?"Proteção reportada como instalada e área livre. O controlador (ESP32) ainda confere o obstáculo antes de fechar.":`FECHAMENTO BLOQUEADO: ${label.toUpperCase()}. ${detail}.`}
   const ok=closeAllowed();
-  document.querySelectorAll('[data-command="CLOSE"]').forEach(b=>{b.disabled=!ok;b.title=ok?"Enviar comando de fechamento":"Fechamento bloqueado: falta proteção na zona de movimento da cancela."});
+  document.querySelectorAll('[data-command="CLOSE"]').forEach(b=>{b.disabled=!ok;b.title=ok?"Enviar comando de fechamento da maquete":"Aguarde a cancela aberta e 5 segundos sem aproximação."});
 }
 function render(){
   const live=isLive(),now=Date.now(),gateLive=topicLive(TOPICS.gate),modeLive=topicLive(TOPICS.mode);
@@ -78,7 +84,7 @@ function render(){
   const fresh=sensorFresh();let sText="Sem leitura",sKind="unknown",sTime="Aguardando leitura";
   if(state.sensorAt!==null){
     if(fresh&&state.distanceValid){sText=`${state.distance.toFixed(1)} cm`;sKind="good";sTime=`Leitura ${fmtAge(now-state.sensorLiveAt)}`}
-    else if(fresh){sText="Sem eco (fora de alcance)";sKind="warn";sTime=`Leitura ${fmtAge(now-state.sensorLiveAt)}`}
+    else if(fresh){sText="Sem eco (distância desconhecida)";sKind="warn";sTime=`Leitura ${fmtAge(now-state.sensorLiveAt)}`}
     else if(live){sText="Sensor sem resposta";sKind="danger";sTime=`Última leitura ${fmtAge(now-state.sensorAt)}`}
     else{sText="Sem leitura";sTime=`Última leitura ${fmtAge(now-state.sensorAt)} (desatualizada)`}
   }
@@ -99,7 +105,7 @@ function render(){
   setText("modeBtn",modeLive&&state.mode?`⟳ Modo ${modeLabel} — tocar para mudar`:"⟳ Modo: aguardando o ESP32");
   setText("autoModeTag",modeLive&&state.mode?`MODO ${modeLabel.toUpperCase()}`:"MODO DESCONHECIDO");
   const tg=$("automationToggle");if(tg){tg.checked=modeLive&&state.mode==="AUTO";tg.disabled=!commandReady()||!modeLive}
-  setText("automationStatus",modeLive&&state.mode?(state.mode==="AUTO"?"Automático: o sensor detecta a aproximação e abre. O fechamento permanece bloqueado até instalar proteção adequada.":"Manual: o botão ABRIR funciona; FECHAR permanece bloqueado por segurança nesta montagem."):"Modo desconhecido: aguardando o ESP32.");
+  setText("automationStatus",modeLive&&state.mode?(state.mode==="AUTO"?"Automático: detecta a aproximação, abre e fecha após 5 segundos sem aproximação (maquete).":"Manual: abra pelo app. Feche após 5 segundos sem aproximação (maquete)."):"Modo desconhecido: aguardando o ESP32.");
   document.querySelectorAll('[data-command="OPEN"]').forEach(b=>{b.disabled=!commandReady()});
   if($("modeBtn"))$("modeBtn").disabled=!commandReady()||!modeLive;
   // ESP32
@@ -281,7 +287,7 @@ function connectMQTT(config){
   }catch(e){setConnection(false,"Erro de configuração");recordMessage("ERRO","broker",e.message);toast(e.message)}
 }
 function publishCommand(command){
-  if(command==="CLOSE"&&!closeAllowed()){toast("Fechamento bloqueado: esta montagem não possui sensor de proteção da zona de movimento.");addEvent("Fechamento bloqueado","Dashboard","Estado de segurança não confirmado ao vivo","danger");return}
+  if(command==="CLOSE"&&!closeAllowed()){toast("Aguarde a cancela aberta e 5 segundos sem aproximação.");addEvent("Fechamento aguardando","Dashboard","O ESP32 ainda não autorizou o fechamento da maquete","warn");return}
   if(!client||!client.connected||!commandReady()){toast("Aguarde a comunicação ao vivo do ESP32 e a conclusão do comando anterior.");return}
   const c=client, body=makeCommand(command,state.espSession,state.espInfo.uptime_s+Math.floor((Date.now()-state.lastLive)/1000)),payload=JSON.stringify(body);
   startPending(command,body.request_id,body.session);render();
