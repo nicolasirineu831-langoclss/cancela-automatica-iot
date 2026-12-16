@@ -1,57 +1,31 @@
-# Firmware do ESP32 — Cancela IoT IFPA
+# Firmware ESP32 — Cancela IoT IFPA
 
-Arquivos (todos na pasta `esp32/firmware/`, o Arduino IDE exige que a pasta tenha o mesmo nome do `.ino`):
+1. Abra **esp32/firmware/firmware.ino** na Arduino IDE. Deixe `command_protocol.h`, `ca_cert.h` e `secrets.h` na pasta firmware. O arquivo de firmware antigo duplicado foi removido.
+2. Instale o pacote de placas ESP32 da Espressif Systems. Instale **PubSubClient 2.8+**, **ESP32Servo** compatível com o pacote de placas e **ArduinoJson 7.x**.
+3. Copie `secrets.example.h` para `secrets.h` e preencha a rede Wi-Fi de 2,4 GHz. Edite também WEB_USER/WEB_PASSWORD com senha exclusiva para o painel local. Para HiveMQ público deixe MQTT_USE_TLS=0, host broker.hivemq.com, porta 1883 e usuário/senha MQTT vazios.
+4. Confira os pinos reais, compile e grave para seu modelo ESP32. Os pinos foram preservados da última versão do repositório:
 
-- `firmware.ino`: firmware completo.
-- `ca_cert.h`: certificados raiz públicos (DigiCert) para validar o EMQX.
-- `secrets.example.h`: modelo. Copie para `secrets.h` e preencha (Wi-Fi e usuário/senha do EMQX). **`secrets.h` nunca vai para o GitHub.**
+| Sinal | GPIO |
+|---|---:|
+| HC-SR04 TRIG | 14 |
+| HC-SR04 ECHO | 27 |
+| Servo | 26 |
+| LED verde | 32 |
+| LED vermelho | 33 |
 
-## Antes de gravar — CONFIRME OS PINOS
+Ângulo fechado: 90°; aberto: 0°. Teste com o braço mecânico removido do eixo. O ECHO precisa de adequação de tensão à entrada de 3,3 V; use montagem validada e alimentação do servo adequada. A placa não tem sensor de confirmação de posição mecânica.
 
-No começo do `firmware.ino` está o bloco de configuração. Os pinos TRIG (25), ECHO (26) e SERVO (13) são valores de exemplo: **troque pelos pinos que você realmente usou**. LEDs usam 18 (verde) e 19 (vermelho), como no firmware original do projeto. Ajuste também `ANGLE_CLOSED` (0) e `ANGLE_OPEN` (90) ao movimento da sua cancela.
+5. Monitor Serial em **115200**. Procure Wi-Fi conectado, IP, conexão MQTT e solicitação de assinatura do comando.
+6. O HiveMQ TCP não depende de NTP. A validade dos comandos usa o tempo de atividade recebido no heartbeat e um identificador de sessão. Um broker privado TLS é opcional: altere host, porta, MQTT_USE_TLS=1, autenticação e CA do deployment em ca_cert.h; nesse caso NTP é necessário para validar o certificado.
 
-## Gravação (computador com Arduino IDE 2.x)
-
-1. Instale o pacote de placas **esp32 (Espressif)** em Ferramentas -> Placa -> Gerenciador de placas.
-2. Em Gerenciar Bibliotecas instale **PubSubClient** (Nick O'Leary) e **ESP32Servo**.
-3. Abra `esp32/firmware/firmware.ino`, copie `secrets.example.h` para `secrets.h` (mesma pasta) e preencha.
-4. Placa: **ESP32 Dev Module**; escolha a porta; clique em Carregar. Se o upload ficar em "Connecting...", segure o botão BOOT.
-5. Abra o Monitor Serial em **115200**. Esperado:
-
-```
-=== Iniciando sistema: Cancela IoT IFPA Braganca ===
-[WIFI] Conectando ao Wi-Fi "..."
-[WIFI] Wi-Fi conectado. IP: ...
-[NTP] Sincronizando horario...
-[MQTT] Conectando ao MQTT e5a11b91.aka.us-east-1.emqxsl.com:8883 (TLS)...
-[MQTT] MQTT conectado.
-[MQTT] Inscrito no topico cancela/comando
-[SENSOR] Distancia: 23.4 cm | Obstaculo: nao | Cancela: FECHADA | ... | Wi-Fi: ok | MQTT: ok
-[CMD] Comando recebido: OPEN
-[CANCELA] Estado atual: ABRINDO ...
-```
-
-## Erros comuns no Monitor Serial
-
-| Mensagem | Causa provável |
+## Diagnóstico
+| Resultado | Próximo passo |
 |---|---|
-| `rc=-2 (falha ao abrir conexao TCP/TLS...)` | Host/porta errados, certificado não confere, ou horário não sincronizado. Teste com `TLS_INSECURE_DEBUG 1` **só para diagnosticar**: se conectar, o problema é o certificado; volte para `0`. |
-| `rc=4 (usuario ou senha INVALIDOS)` | `MQTT_USER`/`MQTT_PASSWORD` em `secrets.h` errados (Client Authentication do EMQX). |
-| `rc=5 (NAO AUTORIZADO)` | ACL do EMQX bloqueando o usuário. |
-| `Aguardando sincronizacao de horario` repetido | A rede bloqueia NTP (porta UDP 123). Tente outro Wi-Fi/hotspot. |
-| `Obstaculo detectado` sempre | Sensor apontado para algo a menos de 15 cm; ajuste a posição ou `OBSTACLE_ON_CM`. |
-| `HC-SR04 sem eco ha 10 s` | Fiação TRIG/ECHO, falta de 5 V no sensor, ou nada a menos de ~4 m na frente. O fechamento fica bloqueado por segurança. |
-| ESP32 reinicia ao mover o servo | Alimente o servo por fonte 5 V separada (GND comum). |
+| Wi-Fi OFF | Verifique rede 2,4 GHz, SSID/senha e alcance. |
+| MQTT rc=-2/-4 | Verifique host, portas, rede/firewall e disponibilidade do broker. Se TLS privado, confira NTP e CA. |
+| MQTT rc=4/5 | Confira autenticação/ACL; no HiveMQ público usuário e senha ficam vazios. |
+| Broker conectado, ESP32 sem resposta | Confira se foi gravado este firmware e ambos usam host e prefixo dos tópicos iguais. |
+| ESP32 online, sem confirmação | Confira aba Conexão MQTT, Monitor Serial e mensagens de evento. |
+| Reinício ao mover servo | Interrompa teste, confira alimentação e montagem com o braço mecânico desconectado. |
 
-## Limite de segurança
-
-Veja `../docs/seguranca.md`: o HC-SR04 serve para a maquete, não substitui sensores de segurança certificados em uma cancela real, e o servo não tem realimentação de posição.
-
-
-## Painel web local e OTA
-
-Depois de gravar o firmware inicial por USB e conectar o ESP32 ao Wi-Fi, consulte o IP no Monitor Serial ou no tópico `esp32/status`. Abra `http://IP_DO_ESP32/` na mesma rede Wi-Fi. O navegador solicitará usuário e senha definidos por `WEB_USER` e `WEB_PASSWORD` em `secrets.h`.
-
-O painel permite salvar distância de detecção/liberação, tempo de confirmação e ângulos do servo na memória Preferences, sem recompilar. Esses parâmetros são aplicados no funcionamento do firmware. A função OTA aceita um firmware `.bin` compilado no Arduino IDE: em **Sketch > Export Compiled Binary**, localize o `.bin` da placa e envie pelo painel. O OTA evita a conexão USB para futuras gravações, mas o código C++ precisa ser compilado para gerar cada novo `.bin`.
-
-Por segurança, troque a senha padrão do painel, não exponha a porta 80 à internet e use somente em rede local confiável. O fechamento continua bloqueado no firmware enquanto não existir proteção física adequada.
+O painel local e OTA continuam disponíveis em http://IP_DO_ESP32/ na mesma rede, com credenciais WEB_USER/WEB_PASSWORD. Não o exponha à internet. Para OTA, compile o novo firmware para a placa e exporte o .bin antes de enviar. Recomenda-se a primeira gravação desta versão por USB.
