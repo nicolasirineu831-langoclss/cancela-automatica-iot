@@ -1,16 +1,15 @@
-// Copie este arquivo para "secrets.h" (mesma pasta) e preencha com os seus dados.
-// "secrets.h" está no .gitignore: NUNCA envie esse arquivo para o GitHub.
 #pragma once
+// Copie para secrets.h NA MESMA PASTA; não envie secrets.h ao GitHub.
+#define WIFI_SSID "SUA_REDE_WIFI_2_4_GHZ"
+#define WIFI_PASSWORD "SUA_SENHA_WIFI"
 
-#define WIFI_SSID      "NOME_DA_SUA_REDE_WIFI"
-#define WIFI_PASSWORD  "SENHA_DO_WIFI"
+// HiveMQ público: apenas bancada didática, sem mecanismo real.
+#define MQTT_USE_TLS 0
+#define MQTT_BROKER_HOST "broker.hivemq.com"
+#define MQTT_BROKER_PORT 1883
+#define MQTT_USER ""
+#define MQTT_PASSWORD ""
 
-// Credenciais do broker EMQX (Access Control -> Client Authentication no console da EMQX).
-// Recomendado: criar um usuário só para o ESP32, diferente do usuário usado no dashboard.
-#define MQTT_USER      "USUARIO_EMQX_DO_ESP32"
-#define MQTT_PASSWORD  "SENHA_EMQX_DO_ESP32"
-
-// Acesso ao painel web local do ESP32 e à atualização OTA.
-// Troque por uma senha forte antes de gravar o firmware.
-#define WEB_USER       "admin"
-#define WEB_PASSWORD   "TROQUE_POR_UMA_SENHA_FORTE"
+// Acesso LOCAL ao painel e OTA (escolha senha forte e exclusiva).
+#define WEB_USER "admin"
+#define WEB_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"

@@ -1,13 +1,13 @@
 /*
   IFPA — Campus Bragança | Projeto IoT: Cancela automática
-  ESP32 + sensor ultrassônico HC-SR04 + servo motor + LED verde/vermelho + MQTT com TLS (EMQX Cloud)
+  ESP32 + sensor ultrassônico HC-SR04 + servo motor + LED verde/vermelho + MQTT (HiveMQ público para bancada)
 
   Professor: Marcus Vinicius Brito
   Equipe: Nicolas Almeida, Dilvana, Emiliane e Jonilson
 
   O QUE ESTE FIRMWARE FAZ
-  - Conecta ao Wi-Fi e ao broker EMQX por TLS (porta 8883) com validação do certificado.
-  - Assina cancela/comando e executa OPEN / CLOSE (JSON {"command":"OPEN"} ou texto puro).
+  - Conecta ao Wi-Fi e ao HiveMQ público via MQTT TCP (1883). TLS opcional para broker privado.
+  - Assina cancela/comando e recebe OPEN/AUTO/MANUAL com ID e sessão. CLOSE é sempre recusado.
   - Lê o HC-SR04 continuamente e publica a distância em cancela/sensor.
   - MODO AUTOMÁTICO: o HC-SR04 detecta a aproximacao e solicita abertura. O fechamento fica
     bloqueado porque este sensor nao monitora toda a zona de movimento da cancela.
@@ -27,6 +27,7 @@
   BIBLIOTECAS (Arduino IDE -> Gerenciar Bibliotecas)
   - PubSubClient (Nick O'Leary)
   - ESP32Servo (Kevin Harrington / John K. Bennett)
+  - ArduinoJson 7.x
   Placa: "ESP32 Dev Module" (pacote esp32 da Espressif, 2.x ou 3.x).
 
   ARQUIVOS NA MESMA PASTA: firmware.ino, ca_cert.h (já incluso) e secrets.h (você cria a partir de
@@ -41,13 +42,21 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <Update.h>
+#include <ArduinoJson.h>
+#include <esp_random.h>
+#include "command_protocol.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, MQTT_USER, MQTT_PASSWORD
 #else
 #error "Falta o arquivo secrets.h. Copie secrets.example.h para secrets.h e preencha os dados."
 #endif
-#include "ca_cert.h"   // EMQX_CA_CERT
+#ifndef MQTT_USE_TLS
+#define MQTT_USE_TLS 0
+#endif
+#if MQTT_USE_TLS
+#include "ca_cert.h" // CA do deployment privado
+#endif
 
 #ifndef WEB_USER
 #error "Defina WEB_USER em secrets.h (veja secrets.example.h)."
@@ -56,14 +65,20 @@
 #error "Defina WEB_PASSWORD em secrets.h com uma senha forte."
 #endif
 
-#define FW_VERSION "2.2.0"
+#define FW_VERSION "2.3.0"
 
 // =====================================================================================
 //  CONFIGURAÇÃO  — confira os PINOS com a sua montagem física antes de gravar!
 // =====================================================================================
-// Broker EMQX (MQTT sobre TLS). O host vem do console da EMQX (página Overview).
-static const char*    MQTT_HOST = "e5a11b91.aka.us-east-1.emqxsl.com";
-static const uint16_t MQTT_PORT = 8883;
+// HiveMQ público para bancada. Não conecte o mecanismo real a broker público.
+#ifndef MQTT_BROKER_HOST
+#define MQTT_BROKER_HOST "broker.hivemq.com"
+#endif
+#ifndef MQTT_BROKER_PORT
+#define MQTT_BROKER_PORT 1883
+#endif
+static const char* MQTT_HOST = MQTT_BROKER_HOST;
+static const uint16_t MQTT_PORT = MQTT_BROKER_PORT;
 
 // Pinos (GPIO). Ajuste TRIG/ECHO/SERVO para os pinos que você realmente usou.
 static const int PIN_TRIG         = 14;   // HC-SR04 TRIG  (saída do ESP32)
@@ -94,7 +109,7 @@ static const uint32_t SENSOR_FAULT_MS    = 10000;   // sem nenhum eco válido po
 static const uint32_t SENSOR_PUB_MAX_MS  = 2000;    // publica a distância pelo menos a cada 2 s
 static const uint32_t SENSOR_PUB_MIN_MS  = 250;     // e no máximo a cada 250 ms
 static const float    SENSOR_PUB_DELTA   = 2.0f;    // ...ou quando variar >= 2 cm
-static const uint32_t HEARTBEAT_MS       = 10000;   // status do ESP32 a cada 10 s
+static const uint32_t HEARTBEAT_MS       = 5000;   // status do ESP32 e snapshot a cada 5 s
 static const uint32_t SERIAL_REPORT_MS   = 1000;    // linha de resumo no monitor serial
 
 // Rede
@@ -104,26 +119,26 @@ static const uint32_t MQTT_BACKOFF_MAX   = 60000;
 static const uint16_t MQTT_KEEPALIVE_S   = 30;
 
 // 0 = validação TLS normal (use sempre). 1 = SOMENTE para diagnóstico: aceita qualquer certificado.
-#define TLS_INSECURE_DEBUG 0
 
 // =====================================================================================
 //  TÓPICOS (iguais aos de js/config.js do dashboard)
 // =====================================================================================
-static const char* T_COMMAND = "cancela/comando";
-static const char* T_SENSOR  = "cancela/sensor";
-static const char* T_GREEN   = "cancela/led_verde/estado";
-static const char* T_RED     = "cancela/led_vermelho/estado";
-static const char* T_GATE    = "cancela/estado";
-static const char* T_ESP     = "esp32/status";
-static const char* T_EVENTS  = "cancela/eventos";
-static const char* T_SAFETY  = "cancela/seguranca/estado";
-static const char* T_MODE    = "cancela/modo";
+#define TOPIC_BASE "ifpa/braganca/info25/cancela-nicolas831"
+static const char* T_COMMAND = TOPIC_BASE "/comando";
+static const char* T_SENSOR  = TOPIC_BASE "/sensor";
+static const char* T_GREEN   = TOPIC_BASE "/led_verde/estado";
+static const char* T_RED     = TOPIC_BASE "/led_vermelho/estado";
+static const char* T_GATE    = TOPIC_BASE "/estado";
+static const char* T_ESP     = TOPIC_BASE "/esp32/status";
+static const char* T_EVENTS  = TOPIC_BASE "/eventos";
+static const char* T_SAFETY  = TOPIC_BASE "/seguranca/estado";
+static const char* T_MODE    = TOPIC_BASE "/modo";
 
 // =====================================================================================
 //  Fila entre a tarefa de rede e o loop principal
 // =====================================================================================
-struct OutMsg { char topic[40]; char payload[200]; bool retain; };
-struct InMsg  { char payload[160]; };
+struct OutMsg { char topic[100]; char payload[384]; bool retain; };
+struct InMsg  { char payload[320]; uint32_t seq; };
 
 static QueueHandle_t g_qOut = nullptr;   // loop -> rede (publicações)
 static QueueHandle_t g_qIn  = nullptr;   // rede -> loop (comandos recebidos)
@@ -134,6 +149,10 @@ static volatile uint32_t g_connectSeq    = 0;   // incrementa a cada (re)conexã
 static volatile uint32_t g_dropped       = 0;
 
 static char g_clientId[40];
+static char g_bootId[17];
+static void formatSession(char* buf, size_t n, uint32_t seq) {
+  snprintf(buf,n,"%s-%08lX",g_bootId,(unsigned long)seq);
+}
 
 // =====================================================================================
 //  Estado da cancela / sensor
@@ -185,7 +204,7 @@ static int safetyCode() { return 3; }   // 3 = desconhecida: HC-SR04 aponta para
 //  Publicação (apenas coloca na fila; a tarefa de rede envia)
 // =====================================================================================
 static bool mqttPublish(const char* topic, const char* payload, bool retain) {
-  if (!g_mqttConnected) return false;
+  if (!g_mqttConnected || !g_qOut || strlen(topic)>=sizeof(OutMsg::topic) || strlen(payload)>=sizeof(OutMsg::payload)) return false;
   OutMsg m;
   strlcpy(m.topic, topic, sizeof(m.topic));
   strlcpy(m.payload, payload, sizeof(m.payload));
@@ -246,20 +265,26 @@ static void publishSensor(uint32_t now) {
   }
 }
 
-static void publishHeartbeat(uint32_t now) {
-  char ip[20];
+static bool publishHeartbeat(uint32_t now) {
+  char ip[20], session[32], b[256];
   strlcpy(ip, WiFi.localIP().toString().c_str(), sizeof(ip));
-  char b[160];
-  snprintf(b, sizeof(b), "{\"online\":true,\"ip\":\"%s\",\"rssi\":%d,\"uptime_s\":%lu,\"fw\":\"%s\"}",
-           ip, (int)WiFi.RSSI(), (unsigned long)(now / 1000), FW_VERSION);
-  if (mqttPublish(T_ESP, b, true)) g_lastHeartbeatMs = now;
+  formatSession(session,sizeof(session),g_connectSeq);
+  snprintf(b, sizeof(b), "{\"online\":true,\"ip\":\"%s\",\"rssi\":%d,\"uptime_s\":%lu,\"fw\":\"%s\",\"session\":\"%s\"}",
+           ip, (int)WiFi.RSSI(), (unsigned long)(now / 1000), FW_VERSION, session);
+  if (!mqttPublish(T_ESP,b,true)) return false;
+  g_lastHeartbeatMs=now;
+  return true;
 }
 
 // =====================================================================================
 //  Tarefa de rede: Wi-Fi + NTP + MQTT/TLS. Nunca bloqueia o loop principal.
 // =====================================================================================
-static WiFiClientSecure g_secure;
-static PubSubClient     g_mqtt(g_secure);
+#if MQTT_USE_TLS
+static WiFiClientSecure g_transport;
+#else
+static WiFiClient g_transport;
+#endif
+static PubSubClient g_mqtt(g_transport);
 
 static const char* mqttStateText(int rc) {
   switch (rc) {
@@ -271,19 +296,22 @@ static const char* mqttStateText(int rc) {
     case 2:  return "client ID recusado";
     case 3:  return "broker indisponivel";
     case 4:  return "usuario ou senha INVALIDOS";
-    case 5:  return "NAO AUTORIZADO (verifique usuario/ACL no EMQX)";
+    case 5:  return "NAO AUTORIZADO (verifique usuario/ACL do broker)";
     default: return "erro desconhecido";
   }
 }
 
 static void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
-  if (strcmp(topic, T_COMMAND) != 0) return;
-  InMsg m;
-  const size_t n = length < sizeof(m.payload) - 1 ? length : sizeof(m.payload) - 1;
-  memcpy(m.payload, payload, n);
-  m.payload[n] = '\0';
-  Serial.printf("[MQTT] Mensagem recebida em %s: %s\n", topic, m.payload);
-  xQueueSend(g_qIn, &m, 0);
+  if (strcmp(topic,T_COMMAND)!=0 || !g_mqttConnected || !g_qIn) return;
+  InMsg m = {};
+  if (length==0 || length>=sizeof(m.payload) || memchr(payload,0,length)) {
+    Serial.println("[MQTT] Payload invalido ou muito grande."); return;
+  }
+  memcpy(m.payload,payload,length);
+  m.payload[length]='\0';
+  m.seq=g_connectSeq;
+  Serial.printf("[MQTT] Comando recebido em %s\n",topic);
+  if (xQueueSend(g_qIn,&m,0)!=pdTRUE) Serial.println("[MQTT] Fila de comandos cheia.");
 }
 
 static bool timeIsValid() { return time(nullptr) > 1700000000; }   // depois de nov/2023 = relógio sincronizado
@@ -300,19 +328,15 @@ static void netTask(void*) {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   wifiLostAt = millis();
 
-#if TLS_INSECURE_DEBUG
-  g_secure.setInsecure();
-  Serial.println("[AVISO] TLS_INSECURE_DEBUG=1: o certificado do servidor NAO esta sendo validado. Use apenas para diagnostico!");
-#else
-  g_secure.setCACert(EMQX_CA_CERT);
+#if MQTT_USE_TLS
+  g_transport.setCACert(EMQX_CA_CERT);
+  g_transport.setHandshakeTimeout(8);
 #endif
-  g_secure.setHandshakeTimeout(8);
-  g_secure.setTimeout(5);
   g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
   g_mqtt.setCallback(onMqttMessage);
   g_mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
   g_mqtt.setSocketTimeout(5);
-  g_mqtt.setBufferSize(512);
+  if (!g_mqtt.setBufferSize(768)) { Serial.println("[MQTT] Memoria insuficiente."); vTaskDelete(nullptr); return; }
 
   for (;;) {
     const uint32_t now = millis();
@@ -322,7 +346,7 @@ static void netTask(void*) {
     if (wifiOk && !wasWifi) {
       Serial.printf("[WIFI] Wi-Fi conectado. IP: %s | RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
       g_wifiUp = true;
-      if (!ntpStarted) {
+      if (MQTT_USE_TLS && !ntpStarted) {
         configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
         ntpStarted = true;
         Serial.println("[NTP] Sincronizando horario (necessario para validar o certificado TLS)...");
@@ -331,8 +355,7 @@ static void netTask(void*) {
       Serial.println("[WIFI] ERRO: Wi-Fi desconectado. Tentando reconectar...");
       g_wifiUp = false;
       g_mqttConnected = false;
-      g_mqtt.disconnect();          // derruba o socket antigo para reconectar do zero quando o Wi-Fi voltar
-      g_secure.stop();
+      g_transport.stop();             // encerra sem DISCONNECT para permitir Last Will do broker
       wifiLostAt = now;
     }
     if (!wifiOk && (now - wifiLostAt) > WIFI_RETRY_MS) {
@@ -345,8 +368,8 @@ static void netTask(void*) {
 
     // ---- MQTT ----
     if (wifiOk) {
-#if TLS_INSECURE_DEBUG
-      const bool timeOk = true;
+#if !MQTT_USE_TLS
+      const bool timeOk=true; // HiveMQ TCP: não depende de NTP.
 #else
       const bool timeOk = timeIsValid();
       if (!timeOk && (now - lastNtpLog) > 5000) {
@@ -357,10 +380,15 @@ static void netTask(void*) {
       if (timeOk && ntpWarned) { Serial.println("[NTP] Horario sincronizado."); ntpWarned = false; }
 #endif
       if (g_mqtt.connected()) {
-        g_mqtt.loop();
-        OutMsg m;
-        while (xQueueReceive(g_qOut, &m, 0) == pdTRUE) {
-          if (!g_mqtt.publish(m.topic, m.payload, m.retain)) Serial.printf("[MQTT] Falha ao publicar em %s\n", m.topic);
+        if (g_mqtt.loop()) {
+          OutMsg m;
+          // Limitar drenagem por ciclo para continuar atendendo o keepalive.
+          for (unsigned i=0;i<16 && xQueueReceive(g_qOut,&m,0)==pdTRUE;i++) {
+            if (!g_mqtt.publish(m.topic,m.payload,m.retain)) {
+              Serial.printf("[MQTT] Falha ao publicar em %s\n",m.topic);
+              g_transport.stop(); break; // conexão seguinte republica snapshot
+            }
+          }
         }
       } else {
         if (g_mqttConnected) {
@@ -372,19 +400,27 @@ static void netTask(void*) {
         OutMsg junk; while (xQueueReceive(g_qOut, &junk, 0) == pdTRUE) {}
 
         if (timeOk && (int32_t)(now - nextMqttAttempt) >= 0) {
-          Serial.printf("[MQTT] Conectando ao MQTT %s:%u (TLS)...\n", MQTT_HOST, (unsigned)MQTT_PORT);
-          const bool ok = g_mqtt.connect(g_clientId, MQTT_USER, MQTT_PASSWORD, T_ESP, 1, true, "{\"online\":false}");
+          Serial.printf("[MQTT] Conectando a %s:%u (%s)...\n",MQTT_HOST,(unsigned)MQTT_PORT,MQTT_USE_TLS?"TLS":"TCP");
+          const bool ok = MQTT_USER[0] ?
+            g_mqtt.connect(g_clientId,MQTT_USER,MQTT_PASSWORD,T_ESP,1,true,"{\"online\":false}") :
+            g_mqtt.connect(g_clientId,T_ESP,1,true,"{\"online\":false}");
           if (ok) {
             Serial.println("[MQTT] MQTT conectado.");
             backoff = MQTT_BACKOFF_MIN;
-            if (g_mqtt.subscribe(T_COMMAND, 0)) Serial.printf("[MQTT] Inscrito no topico %s\n", T_COMMAND);
-            else Serial.printf("[MQTT] ERRO: nao foi possivel assinar %s\n", T_COMMAND);
-            g_connectSeq++;
-            g_mqttConnected = true;
+            if (g_mqtt.subscribe(T_COMMAND,1)) {
+              g_connectSeq++;
+              g_mqttConnected=true;
+              Serial.printf("[MQTT] Solicitei assinatura QoS 1 em %s\n",T_COMMAND);
+            } else {
+              Serial.printf("[MQTT] ERRO ao solicitar assinatura em %s\n",T_COMMAND);
+              g_transport.stop(); nextMqttAttempt=millis()+MQTT_BACKOFF_MIN;
+            }
           } else {
             const int rc = g_mqtt.state();
             char tls[100] = "";
-            g_secure.lastError(tls, sizeof(tls));
+#if MQTT_USE_TLS
+            g_transport.lastError(tls,sizeof(tls));
+#endif
             Serial.printf("[MQTT] ERRO de conexao: rc=%d (%s)%s%s\n", rc, mqttStateText(rc), tls[0] ? " | TLS: " : "", tls);
             Serial.printf("[MQTT] Nova tentativa em %lu s.\n", (unsigned long)(backoff / 1000));
             nextMqttAttempt = millis() + backoff;
@@ -520,61 +556,73 @@ static void autoStep(uint32_t now) {
 // =====================================================================================
 //  Comandos MQTT
 // =====================================================================================
-// Aceita {"command":"OPEN", ...} (formato do dashboard) ou o texto puro OPEN / CLOSE.
-static bool parseCommand(const char* in, char* out, size_t outSize) {
-  char buf[160];
-  strlcpy(buf, in, sizeof(buf));
-  const char* p = strstr(buf, "\"command\"");
-  if (p) {
-    p += 9;
-    while (*p && *p != ':') p++;
-    if (*p == ':') p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return false;
-    p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i < outSize - 1) { out[i++] = (char)toupper((unsigned char)*p); p++; }
-    out[i] = '\0';
-    return i > 0;
-  }
-  p = buf;
-  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '"') p++;
-  if (*p == '{' || *p == '[') return false;     // JSON sem o campo "command": inválido
-  size_t i = 0;
-  while (*p && *p != '"' && *p != ' ' && *p != '\r' && *p != '\n' && i < outSize - 1) { out[i++] = (char)toupper((unsigned char)*p); p++; }
-  out[i] = '\0';
-  return i > 0;
-}
+// Comando JSON com identificador, sessão MQTT e prazo de validade.
+struct CommandRecord {
+  char id[41];
+  char command[8];
+  bool accepted;
+  const char* reason;
+};
+static CommandRecord resultCache[8]={};
+static uint8_t resultIndex=0;
+static uint32_t resultSeq=0;
 
-static void handleCommand(const char* payload) {
-  char cmd[16];
-  if (!parseCommand(payload, cmd, sizeof(cmd))) {
-    Serial.println("[CMD] Comando ignorado: payload vazio ou invalido.");
-    publishEvent("command_invalid");
-    return;
+static void sendResult(const CommandRecord& r,const char* session);
+static void sendResult(const CommandRecord& r, const char* session) {
+  JsonDocument doc;
+  doc["event"]=r.accepted?"command_accepted":"command_rejected";
+  doc["command"]=r.command;
+  doc["request_id"]=r.id;
+  doc["session"]=session;
+  doc["reason"]=r.reason;
+  char b[320];
+  serializeJson(doc,b,sizeof(b));
+  mqttPublish(T_EVENTS,b,false);
+}
+static void handleCommand(const char* payload,uint32_t seq) {
+  if (!g_mqttConnected || seq!=g_connectSeq) return;
+  JsonDocument doc;
+  if (deserializeJson(doc,payload) || !doc.is<JsonObject>() ||
+      !doc["command"].is<const char*>() || !doc["request_id"].is<const char*>() ||
+      !doc["session"].is<const char*>() || !doc["issued_uptime_s"].is<int64_t>()) {
+    Serial.println("[CMD] JSON sem campos obrigatorios (atualize o site)."); return;
   }
-  if (strcmp(cmd, "OPEN") == 0) {
-    Serial.println("[CMD] Comando recebido: OPEN");
-    publishEvent("command_received", "OPEN");
-    if (g_gate == G_OPEN || g_gate == G_OPENING) { publishEvent("already_open", "OPEN"); publishGate(); }
-    else startOpening();
-  } else if (strcmp(cmd, "CLOSE") == 0) {
-    Serial.println("[CMD] CLOSE recebido, mas recusado: falta sensor que monitore a zona de movimento da cancela.");
-    publishEvent("command_received", "CLOSE");
-    publishEvent("close_rejected", "CLOSE", "movement_zone_protection_not_installed");
+  const char* cmd=doc["command"].as<const char*>();
+  const char* id=doc["request_id"].as<const char*>();
+  const char* received=doc["session"].as<const char*>();
+  char session[32];
+  formatSession(session,sizeof(session),seq);
+  if (!validRequestId(id) || !validCommand(cmd) || !sameSession(received,session)) {
+    Serial.println("[CMD] Comando invalido ou de sessao anterior."); return;
+  }
+  if (resultSeq!=seq) { memset(resultCache,0,sizeof(resultCache)); resultIndex=0; resultSeq=seq; }
+  for (const auto& r:resultCache) {
+    if (r.id[0] && !strcmp(r.id,id)) {
+      if (!strcmp(r.command,cmd)) sendResult(r,session);
+      return;
+    }
+  }
+  CommandRecord r={};
+  strlcpy(r.id,id,sizeof(r.id));strlcpy(r.command,cmd,sizeof(r.command));
+  r.accepted=false;r.reason="command_expired";
+  if (!recentCommand(doc["issued_uptime_s"].as<int64_t>(),(int64_t)(millis()/1000UL))) {
+    Serial.println("[CMD] Comando expirado ou tempo de atividade incorreto.");
+  } else if (!strcmp(cmd,"CLOSE")) {
+    r.reason="movement_zone_protection_not_installed";
     publishSafety();
-  } else if (strcmp(cmd, "AUTO") == 0 || strcmp(cmd, "MANUAL") == 0) {
-    const Mode wanted = (cmd[0] == 'A') ? MODE_AUTO : MODE_MANUAL;
-    Serial.printf("[CMD] Comando recebido: %s\n", cmd);
-    publishEvent("command_received", cmd);
-    g_mode = wanted;
-    g_prefs.putUChar("mode", (uint8_t)g_mode);
-    Serial.printf("[MODO] Modo atual: %s\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
-    publishMode();
+  } else if (!strcmp(cmd,"OPEN")) {
+    if (g_gate!=G_OPEN && g_gate!=G_OPENING) startOpening();
+    publishGate();
+    r.accepted=true;r.reason="opening_requested";
   } else {
-    Serial.println("[CMD] Comando desconhecido (esperado OPEN, CLOSE, AUTO ou MANUAL).");
-    publishEvent("command_unknown");
+    const Mode wanted=cmd[0]=='A'?MODE_AUTO:MODE_MANUAL;
+    if (g_mode==wanted || g_prefs.putUChar("mode",(uint8_t)wanted)==sizeof(uint8_t)) {
+      g_mode=wanted;publishMode();r.accepted=true;r.reason="mode_applied";
+    } else r.reason="persist_failed";
   }
+  resultCache[resultIndex]=r;resultIndex=(resultIndex+1)%8;
+  sendResult(r,session);
+  Serial.printf("[CMD] %s: %s (%s)\n",cmd,r.accepted?"aceito":"recusado",r.reason);
 }
 
 // =====================================================================================
@@ -681,6 +729,7 @@ void setup() {
   snprintf(g_clientId, sizeof(g_clientId), "ifpa-esp32-%012llX", (unsigned long long)ESP.getEfuseMac());
   Serial.printf("[MQTT] Client ID do ESP32: %s\n", g_clientId);
 
+  snprintf(g_bootId,sizeof(g_bootId),"%08lX%08lX",(unsigned long)esp_random(),(unsigned long)esp_random());
   g_prefs.begin("cancela", false);
   loadWebConfig();
   g_angle = ANGLE_CLOSED; g_target = ANGLE_CLOSED; g_servo.write(g_angle);
@@ -688,11 +737,11 @@ void setup() {
   g_mode = (g_prefs.getUChar("mode", (uint8_t)MODE_AUTO) == (uint8_t)MODE_MANUAL) ? MODE_MANUAL : MODE_AUTO;
   Serial.printf("[MODO] Modo atual: %s (salvo na memoria)\n", g_mode == MODE_AUTO ? "AUTOMATICO" : "MANUAL");
 
-  g_qOut = xQueueCreate(16, sizeof(OutMsg));
+  g_qOut = xQueueCreate(32, sizeof(OutMsg));
   g_qIn  = xQueueCreate(4, sizeof(InMsg));
   g_lastValidMs = millis();
 
-  xTaskCreate(netTask, "net", 12288, nullptr, 1, nullptr);
+  if (!g_qOut || !g_qIn || xTaskCreate(netTask,"net",12288,nullptr,1,nullptr)!=pdPASS) Serial.println("[MQTT] Falha ao criar filas/tarefa de rede.");
   setupWebPanel();   // Wi-Fi + MQTT em segundo plano
 }
 
@@ -703,7 +752,7 @@ void loop() {
   sensorStep(now);
 
   InMsg in;
-  while (xQueueReceive(g_qIn, &in, 0) == pdTRUE) handleCommand(in.payload);
+  while (g_qIn && xQueueReceive(g_qIn,&in,0)==pdTRUE) handleCommand(in.payload,in.seq);
 
   autoStep(now);
   gateStep(now);
@@ -718,6 +767,10 @@ void loop() {
   }
 
   if (g_mqttConnected) {
+    // Heartbeat antes do snapshot: o site identifica a sessão antes dos estados.
+    if (now - g_lastHeartbeatMs >= HEARTBEAT_MS && publishHeartbeat(now)) {
+      g_pubGate=g_pubGreen=g_pubRed=g_pubSafety=g_pubMode=-1;
+    }
     if (g_pubGate != (int)g_gate) publishGate();
     if (g_pubMode != (int)g_mode) publishMode();
     publishLeds();
@@ -728,7 +781,7 @@ void loop() {
     const bool moved = g_distValid && fabsf(g_distance - g_pubDist) >= SENSOR_PUB_DELTA;
     if (since >= SENSOR_PUB_MAX_MS || validChanged || (moved && since >= SENSOR_PUB_MIN_MS)) publishSensor(now);
 
-    if (now - g_lastHeartbeatMs >= HEARTBEAT_MS) publishHeartbeat(now);
+
   }
 
   if (now - g_lastSerialMs >= SERIAL_REPORT_MS) {
